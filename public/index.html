@@ -961,6 +961,24 @@
     }, []);
     useEffect(() => { loadCookieAccounts(); }, [loadCookieAccounts]);
 
+    // Tài khoản ĐÃ gán người phụ trách trên tab PHỤ TRÁCH (Google Sheet) nhưng
+    // CHƯA từng add cookie (không có document nào trong Firestore collection
+    // "cookies") — khác với "Lỗi cookie" (đã add nhưng SPC_ST hết hạn/thiếu).
+    // Lấy từ GET /api/owners-debug (sheetNotInFirestoreByOwner), hiển thị thêm
+    // 1 cột trong bảng "Tổng hợp theo người phụ trách" bên dưới.
+    const [missingCookieByOwner, setMissingCookieByOwner] = useState({});
+    useEffect(() => {
+      let cancelled = false;
+      (async () => {
+        try {
+          const res  = await fetch("/api/owners-debug");
+          const json = await res.json();
+          if (!cancelled && json.success) setMissingCookieByOwner(json.sheetNotInFirestoreByOwner || {});
+        } catch {}
+      })();
+      return () => { cancelled = true; };
+    }, [data]);
+
     const saveCookie = useCallback(async () => {
       if (!newAccKey.trim() || !newAccCookie.trim()) { setSaveMsg("Cần nhập tài khoản + cookie"); return; }
       setSavingCookie(true); setSaveMsg("");
@@ -1049,8 +1067,8 @@
         .catch(e => setClickTotals(prev => ({ ...prev, [key]: { state: "error", error: e.message } })));
     }, []);
 
-    const STATUS_LABEL = { all:"Tất cả", live:"Đang LIVE", done:"Đã kết thúc", notlive:"Không LIVE", live0:"LIVE 0đ", error:"Lỗi cookie" };
-    const accountMode = statusFilter === "notlive" || statusFilter === "error";
+    const STATUS_LABEL = { all:"Tất cả", live:"Đang LIVE", done:"Đã kết thúc", notlive:"Không LIVE", live0:"LIVE 0đ", error:"Lỗi cookie", nocookie:"Chưa add cookie" };
+    const accountMode = statusFilter === "notlive" || statusFilter === "error" || statusFilter === "nocookie";
 
     // ── HÀM DÙNG CHUNG ─────────────────────────────────────────────────────
     const isAccLive = a => !a.error && (a.sessions||[]).some(s => s.status === 1);
@@ -1065,6 +1083,11 @@
         case "live0":   return isLive0(a);
         case "error":   return !!a.error;
         case "done":    return !a.error;
+        // "nocookie" chỉ có ý nghĩa với danh sách phantom lấy từ missingCookieByOwner
+        // (xem accountRows) — các tài khoản đó không nằm trong `scoped`/`data` (lấy từ
+        // Firestore) nên ở đây phải loại hết, nếu không "Tài khoản" (cards) sẽ hiện
+        // nhầm TOÀN BỘ tài khoản (vì default trả về true).
+        case "nocookie": return false;
         default:        return true;
       }
     };
@@ -1106,9 +1129,15 @@
         error:   list.filter(a => a.error).length,
         carts:   list.reduce((m,a)=>{ if (a.cart) m[a.cart]=(m[a.cart]||0)+1; return m; }, {}),
       });
+      // Người phụ trách chỉ xuất hiện trong missingCookieByOwner (toàn bộ tài
+      // khoản được gán cho họ trên Sheet đều CHƯA add cookie, nên không có
+      // trong `data`/`owners` — vốn chỉ lấy từ Firestore) vẫn cần 1 dòng riêng,
+      // nếu không sẽ bị lọt hẳn khỏi bảng dù họ đang được gán việc trên Sheet.
+      const extraOwners = Object.keys(missingCookieByOwner).filter(o => o !== "__none__" && !owners.includes(o));
       return [...owners.map(o => ({ owner: o, label: o, ...calc(data.filter(a => a.owner === o)) })),
+        ...extraOwners.map(o => ({ owner: o, label: o, ...calc([]) })),
         { owner: "__none__", label: "(Chưa gán)", ...calc(data.filter(a => !a.owner)) }];
-    }, [data, owners]);
+    }, [data, owners, missingCookieByOwner]);
     const ownerTotal = useMemo(() => ownerStats.reduce((t,r) => ({
       total:t.total+r.total, live:t.live+r.live, notlive:t.notlive+r.notlive, live0:t.live0+r.live0, error:t.error+r.error,
       carts: Object.fromEntries(cartValues.map(c => [c, (t.carts[c]||0) + (r.carts[c]||0)]))
@@ -1119,7 +1148,10 @@
       setOwnerFilter(owner); setActiveAccount("all"); setSearchQ(""); setDateFrom(""); setDateTo(""); setPage(1);
       if (kind.startsWith("cart:")) { setCartFilter(kind.slice(5)); setStatusFilter("all"); }
       else { setCartFilter("all"); setStatusFilter(kind === "total" ? "all" : kind); }
-      setShowAccounts(true);
+      // "nocookie" là danh sách phantom (không nằm trong `data`) nên không có
+      // thẻ nào để hiện ở phần "Tài khoản" — chỉ cần mở ngay bảng "Chi tiết
+      // phiên live" bên dưới (đang hiển thị accountRows) là đủ.
+      if (kind !== "nocookie") setShowAccounts(true);
     };
 
     // Thẻ tài khoản (phần "Tài khoản")
@@ -1152,6 +1184,27 @@
     // (b) chế độ TÀI KHOẢN (Không LIVE / Lỗi cookie): mỗi dòng là 1 tài khoản
     const accountRows = useMemo(() => {
       if (!accountMode) return [];
+      // "Chưa add cookie": danh sách PHANTOM — tài khoản đã gán người phụ trách
+      // trên Sheet nhưng không có document nào trong Firestore collection
+      // "cookies", nên không nằm trong `scoped`/`data` (lấy từ /api/stats) và
+      // không có sessions/cart/zalo gì để hiển thị — chỉ có tên + người phụ
+      // trách. Tái dùng field "error" để các cột "Lịch sử cũ"/"Ghi chú"/bấm vào
+      // tên tài khoản tự xử lý đúng như 1 tài khoản lỗi (không bấm được, không
+      // có nút kiểm tra lịch sử — vì thật ra chưa hề có cookie để gọi API).
+      if (statusFilter === "nocookie") {
+        const entries = ownerFilter === "all"
+          ? Object.entries(missingCookieByOwner).flatMap(([o, list]) => (list||[]).map(k => ({ key:k, owner:o })))
+          : (missingCookieByOwner[ownerFilter] || []).map(k => ({ key:k, owner:ownerFilter }));
+        return entries
+          .filter(e => !q || (e.key||"").toLowerCase().includes(q))
+          .sort((a,b) => a.key.localeCompare(b.key))
+          .map(e => ({
+            key: e.key, owner: e.owner || "", cart:"", zalo:"", total:0, last:0, idleMs:null,
+            error: "Chưa add cookie (chưa có trong hệ thống)",
+            note:  "Chưa add cookie (chưa có trong hệ thống)",
+            historyState: null,
+          }));
+      }
       return scoped
         .filter(a => matchState(a) && (activeAccount === "all" || a.key === activeAccount) && (!q || (a.key||"").toLowerCase().includes(q)))
         .map(a => {
@@ -1192,7 +1245,7 @@
           }
           return (y.last - x.last) || x.owner.localeCompare(y.owner) || x.key.localeCompare(y.key);
         });
-    }, [scoped, statusFilter, activeAccount, q, historyCheck, idleFilter, idleSortDir]);
+    }, [scoped, statusFilter, activeAccount, q, historyCheck, idleFilter, idleSortDir, missingCookieByOwner, ownerFilter]);
 
     const rowsAll = accountMode ? accountRows : sessionRows;
     const filtered = sessionRows; // giữ tên cũ cho phần còn lại
@@ -1276,17 +1329,21 @@
       <div className="section-header"><div className="section-label">Tổng hợp theo người phụ trách</div><div className="section-line"/></div>
       <div className="owner-table-wrap">
         <table className="owner-table">
-          <thead><tr><th>Phụ trách</th><th>Tổng TK</th><th>Đang LIVE</th><th>Không LIVE</th><th>LIVE 0đ</th><th>Lỗi cookie</th>{cartValues.map(c=><th key={c}>Giỏ {c}</th>)}</tr></thead>
+          <thead><tr><th>Phụ trách</th><th>Tổng TK</th><th>Đang LIVE</th><th>Không LIVE</th><th>LIVE 0đ</th><th>Lỗi cookie</th><th title="Đã gán người phụ trách trên Sheet nhưng CHƯA từng add cookie (khác với Lỗi cookie — đã add nhưng cookie hết hạn)">Chưa add cookie</th>{cartValues.map(c=><th key={c}>Giỏ {c}</th>)}</tr></thead>
           <tbody>
-            {ownerStats.map(r => <tr key={r.owner} className={ownerFilter===r.owner?"sel":""}>
+            {ownerStats.map(r => {
+              const missingList = missingCookieByOwner[r.owner] || [];
+              return <tr key={r.owner} className={ownerFilter===r.owner?"sel":""}>
               <td className="owner-name">{r.label}</td>
               <td><button className="ot-cell" onClick={()=>pickOwnerCell(r.owner,"total")}>{r.total}</button></td>
               <td><button className="ot-cell green" onClick={()=>pickOwnerCell(r.owner,"live")}>{r.live}</button></td>
               <td><button className="ot-cell" onClick={()=>pickOwnerCell(r.owner,"notlive")}>{r.notlive}</button></td>
               <td><button className="ot-cell orange" onClick={()=>pickOwnerCell(r.owner,"live0")}>{r.live0}</button></td>
               <td><button className="ot-cell red" onClick={()=>pickOwnerCell(r.owner,"error")}>{r.error}</button></td>
+              <td><button className="ot-cell red" onClick={()=>pickOwnerCell(r.owner,"nocookie")} title={missingList.length ? missingList.join(", ") : undefined}>{missingList.length}</button></td>
               {cartValues.map(c=><td key={c}><button className="ot-cell" onClick={()=>pickOwnerCell(r.owner,"cart:"+c)}>{r.carts[c]||0}</button></td>)}
-            </tr>)}
+            </tr>;
+            })}
             <tr className="total-row">
               <td className="owner-name">Tổng</td>
               <td><button className="ot-cell" onClick={()=>pickOwnerCell("all","total")}>{ownerTotal.total}</button></td>
@@ -1294,6 +1351,7 @@
               <td><button className="ot-cell" onClick={()=>pickOwnerCell("all","notlive")}>{ownerTotal.notlive}</button></td>
               <td><button className="ot-cell orange" onClick={()=>pickOwnerCell("all","live0")}>{ownerTotal.live0}</button></td>
               <td><button className="ot-cell red" onClick={()=>pickOwnerCell("all","error")}>{ownerTotal.error}</button></td>
+              <td><button className="ot-cell red" onClick={()=>pickOwnerCell("all","nocookie")} title={Object.values(missingCookieByOwner).flat().join(", ") || undefined}>{Object.values(missingCookieByOwner).reduce((a,l)=>a+l.length,0)}</button></td>
               {cartValues.map(c=><td key={c}><button className="ot-cell" onClick={()=>pickOwnerCell("all","cart:"+c)}>{ownerTotal.carts[c]||0}</button></td>)}
             </tr>
           </tbody>
@@ -1344,7 +1402,7 @@
         <div className="toolbar-divider"/>
         <div className="filter-group">
           <span className="filter-group-label">Trạng thái:</span>
-          {[["all","Tất cả"],["live",`🔴 Đang LIVE (${liveCount})`],["done","Đã kết thúc"],["notlive",`⚪ Không LIVE (${notLiveCount})`],["live0",`🟠 LIVE 0đ (${live0Count})`],["error",`⚠ Lỗi cookie (${errorCount})`]]
+          {[["all","Tất cả"],["live",`🔴 Đang LIVE (${liveCount})`],["done","Đã kết thúc"],["notlive",`⚪ Không LIVE (${notLiveCount})`],["live0",`🟠 LIVE 0đ (${live0Count})`],["error",`⚠ Lỗi cookie (${errorCount})`],["nocookie",`🚫 Chưa add cookie (${Object.values(missingCookieByOwner).reduce((a,l)=>a+l.length,0)})`]]
             .map(([v,l])=><button key={v} className={`pill ${statusFilter===v?"active":""}`} onClick={()=>setStatusFilter(statusFilter===v?"all":v)}>{l}</button>)}
         </div>
         {cartValues.length > 0 && <>

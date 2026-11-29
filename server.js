@@ -258,6 +258,20 @@ app.get("/api/owners-debug", async (req, res) => {
         const duplicates = Object.values(dup).filter(v => v.length > 1);
         const byOwner = {};
         for (const k of fsKeys) { const o = getOwner(k) || "(chưa gán)"; byOwner[o] = (byOwner[o] || 0) + 1; }
+
+        // Nhóm các tài khoản ĐÃ gán người phụ trách trên Sheet nhưng CHƯA từng
+        // add cookie (không có document nào trong Firestore collection "cookies")
+        // theo từng người phụ trách — để dashboard hiển thị thêm 1 cột "Chưa add
+        // cookie" trong bảng Tổng hợp theo người phụ trách (owner-table), bên
+        // cạnh Tổng TK / Đang LIVE / Không LIVE / LIVE 0đ / Lỗi cookie hiện có.
+        // Mọi account trong sheetNotInFirestore đều đến từ OWNERS (map ACCOUNT+
+        // PHỤ TRÁCH không rỗng) nên luôn có owner — "__none__" chỉ là phòng hờ.
+        const sheetNotInFirestoreByOwner = {};
+        for (const acc of sheetNotInFirestore) {
+            const o = getOwner(acc) || "__none__";
+            (sheetNotInFirestoreByOwner[o] = sheetNotInFirestoreByOwner[o] || []).push(acc);
+        }
+
         res.json({
             success: true, ownersSource, ownersLastSync,
             ownersMappingCount: Object.keys(OWNERS).length,
@@ -266,6 +280,7 @@ app.get("/api/owners-debug", async (req, res) => {
             firestoreWithoutOwnerCount: noOwner.length,
             sheetNotInFirestoreCount: sheetNotInFirestore.length,
             sheetNotInFirestore,
+            sheetNotInFirestoreByOwner,
             duplicateKeysInSheet: duplicates,
             firestoreWithoutOwnerSample: noOwner.slice(0, 50),
         });
