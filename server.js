@@ -456,6 +456,37 @@ app.delete("/api/cookie/:account", async (req, res) => {
     }
 });
 
+// Xoá NHIỀU account cùng lúc khỏi collection "cookies" — dùng để dọn các
+// cookie không còn dùng nữa (tài khoản đã nghỉ, trùng, đổi tên...). Body:
+// { accounts: string[] }. CHỈ xoá đúng những account client gửi lên (người
+// dùng tự tick chọn trên dashboard) — route này không tự suy luận "không
+// còn dùng" để tránh xoá nhầm tài khoản vẫn đang cần theo dõi.
+app.post("/api/cookie/bulk-delete", async (req, res) => {
+    try {
+        const { accounts } = req.body || {};
+        if (!Array.isArray(accounts) || accounts.length === 0) {
+            return res.status(400).json({ success: false, error: "Thiếu danh sách account cần xoá" });
+        }
+        const keys = [...new Set(accounts.map((a) => String(a || "").trim()).filter(Boolean))];
+
+        const deleted = [];
+        const failed = [];
+        for (const key of keys) {
+            try {
+                await deleteDoc(doc(db, "cookies", key));
+                deleted.push(key);
+            } catch (err) {
+                failed.push({ account: key, error: err.message });
+            }
+        }
+
+        res.json({ success: true, deleted, failed });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
