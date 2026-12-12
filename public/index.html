@@ -10,7 +10,11 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
   <style>
-    @keyframes toastIn { from { opacity:0; transform:translateX(16px); } to { opacity:1; transform:translateX(0); } }
+    @keyframes toastIn { from { opacity:0; transform:translateX(28px) scale(.9); } to { opacity:1; transform:translateX(0) scale(1); } }
+    @keyframes toastPop { 0% { transform:scale(.4) rotate(-12deg); } 60% { transform:scale(1.2) rotate(6deg); } 100% { transform:scale(1) rotate(0deg); } }
+    @keyframes toastGlow { 0%,100% { box-shadow:0 8px 24px rgba(0,0,0,.45), 0 0 0 0 rgba(34,197,94,.45); } 50% { box-shadow:0 8px 24px rgba(0,0,0,.45), 0 0 0 7px rgba(34,197,94,0); } }
+    @keyframes toastBar { from { width:100%; } to { width:0%; } }
+    @keyframes toastOut { 0% { opacity:1; transform:translateX(0) scale(1) rotate(0deg); } 100% { opacity:0; transform:translateX(90px) scale(.7) rotate(14deg); } }
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     :root {
       color-scheme: dark;
@@ -3575,16 +3579,166 @@
   }
 
   /* ══════════════════════════════════════
+     Hiệu ứng pháo hoa — bắn kèm mỗi lần có toast "đơn nổ". Canvas full-màn-hình,
+     vẽ bằng tay (không thư viện ngoài) để nhẹ. `fire` là một timestamp: mỗi lần
+     đổi giá trị (kể cả bắn liên tiếp nhiều đơn) sẽ tạo thêm một đợt pháo hoa mới
+     chồng lên đợt cũ. pointerEvents:none nên không chặn thao tác bên dưới.
+     ══════════════════════════════════════ */
+  function Fireworks({ fire }) {
+    const canvasRef    = useRef(null);
+    const rocketsRef   = useRef([]); // quả pháo đang bay lên, chưa nổ
+    const particlesRef = useRef([]); // hạt sáng sau khi nổ (+ hạt khói vệt bay)
+    const rafRef       = useRef(null);
+
+    useEffect(() => {
+      if (!fire) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      const dpr = window.devicePixelRatio || 1;
+      const resize = () => {
+        canvas.width  = window.innerWidth  * dpr;
+        canvas.height = window.innerHeight * dpr;
+        canvas.style.width  = window.innerWidth  + "px";
+        canvas.style.height = window.innerHeight + "px";
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      };
+      resize();
+      window.addEventListener("resize", resize);
+
+      const colors = ["#22c55e", "#f59e0b", "#EE4D2D", "#38bdf8", "#e879f9", "#facc15"];
+
+      // Vòng lặp vẽ — chỉ khởi động 1 lần, các quả pháo bắn trễ (setTimeout bên
+      // dưới) sẽ tự được vòng lặp này nhặt lên vì nó đọc trực tiếp từ rocketsRef/
+      // particlesRef (không phải snapshot chụp lúc effect chạy).
+      const tick = () => {
+        ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+        let alive = false;
+
+        // --- Quả pháo đang bay lên: để lại vệt khói, chậm dần rồi nổ trên không ---
+        for (const r of rocketsRef.current) {
+          if (r.exploded) continue;
+          alive = true;
+          r.vy += GRAVITY; // trọng lực kéo chậm dần khi lên cao — giống pháo hoa thật
+          r.x  += r.vx;
+          r.y  += r.vy;
+
+          r.trail.push({ x: r.x, y: r.y });
+          if (r.trail.length > 14) r.trail.shift();
+          r.trail.forEach((t, idx) => {
+            ctx.globalAlpha = ((idx + 1) / r.trail.length) * 0.55;
+            ctx.fillStyle = r.color;
+            ctx.beginPath();
+            ctx.arc(t.x, t.y, 1.6, 0, Math.PI * 2);
+            ctx.fill();
+          });
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = "#fff8e1";
+          ctx.beginPath();
+          ctx.arc(r.x, r.y, 2, 0, Math.PI * 2);
+          ctx.fill();
+
+          // Gần hết trớn (vy~0) hoặc đã tới độ cao mục tiêu -> nổ tại đây.
+          if (r.vy >= -0.6 || r.y <= r.targetY) {
+            r.exploded = true;
+            const n = 42;
+            for (let i = 0; i < n; i++) {
+              const angle = (Math.PI * 2 * i) / n + Math.random() * 0.25;
+              const speed = 2 + Math.random() * 3.4;
+              particlesRef.current.push({
+                x: r.x, y: r.y,
+                vx: Math.cos(angle) * speed,
+                vy: Math.sin(angle) * speed,
+                color: r.color,
+                life: 1,
+                decay: 0.011 + Math.random() * 0.01,
+              });
+            }
+          }
+        }
+        rocketsRef.current = rocketsRef.current.filter(r => !r.exploded);
+
+        // --- Hạt sáng sau khi nổ ---
+        for (const p of particlesRef.current) {
+          if (p.life <= 0) continue;
+          alive = true;
+          p.x += p.vx;
+          p.y += p.vy;
+          p.vy += 0.045; // trọng lực
+          p.vx *= 0.985;
+          p.life -= p.decay;
+          ctx.globalAlpha = Math.max(p.life, 0);
+          ctx.fillStyle = p.color;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 2.3, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalAlpha = 1;
+
+        if (alive) {
+          rafRef.current = requestAnimationFrame(tick);
+        } else {
+          particlesRef.current = [];
+          ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+          rafRef.current = null;
+        }
+      };
+      const ensureLoopRunning = () => {
+        if (!rafRef.current) rafRef.current = requestAnimationFrame(tick);
+      };
+
+      // Bắn 2-3 quả pháo, mỗi quả xuất phát từ đáy màn hình lệch giờ một chút
+      // (giống pháo hoa thật bắn nối tiếp nhau chứ không nổ cùng lúc).
+      const GRAVITY = 0.14;
+      const rocketCount = 2 + Math.floor(Math.random() * 2);
+      const timeoutIds = [];
+      for (let i = 0; i < rocketCount; i++) {
+        const startX  = window.innerWidth  * (0.15 + Math.random() * 0.7);
+        const startY  = window.innerHeight + 10;
+        // Nổ ở khoảng 8%-30% chiều cao tính từ đỉnh màn hình — cao gần sát trên.
+        const targetY = window.innerHeight * (0.08 + Math.random() * 0.22);
+        const color   = colors[Math.floor(Math.random() * colors.length)];
+        const delay   = i * (130 + Math.random() * 160);
+        // Tính vận tốc ban đầu theo đúng quãng đường cần bay (công thức rơi tự
+        // do ngược: v0 = căn(2·g·quãng đường)) để pháo luôn hết trớn (vy≈0)
+        // đúng lúc chạm độ cao mục tiêu, bất kể màn hình cao hay thấp.
+        const dist = startY - targetY;
+        const v0   = Math.sqrt(2 * GRAVITY * dist);
+        timeoutIds.push(setTimeout(() => {
+          rocketsRef.current.push({
+            x: startX, y: startY,
+            vx: (Math.random() - 0.5) * 0.6,
+            vy: -v0,
+            targetY, color, trail: [], exploded: false,
+          });
+          ensureLoopRunning();
+        }, delay));
+      }
+
+      return () => {
+        window.removeEventListener("resize", resize);
+        timeoutIds.forEach(id => clearTimeout(id));
+      };
+    }, [fire]);
+
+    useEffect(() => () => { if (rafRef.current) cancelAnimationFrame(rafRef.current); }, []);
+
+    return <canvas ref={canvasRef} style={{position:"fixed", inset:0, zIndex:9998, pointerEvents:"none"}}/>;
+  }
+
+  /* ══════════════════════════════════════
      Thông báo "doanh thu mới" — lấy thẳng từ DỮ LIỆU PHIÊN LIVE (confirmedOrders/
      confirmedSales của từng phiên, cùng nguồn với tab "Phiên Live"), KHÔNG phải
      từ danh sách đơn hoa hồng (affiliate) của tab Hoa Hồng. Mỗi lần `data` (kết
      quả /api/stats) được làm mới, so sánh với lần trước để phát hiện phiên nào
-     vừa tăng đơn xác nhận / doanh thu xác nhận rồi hiện toast góc trên-phải.
+     vừa tăng đơn xác nhận / doanh thu xác nhận rồi hiện toast góc trên-phải, kèm
+     hiệu ứng pháo hoa (Fireworks ở trên).
      Hoạt động xuyên suốt mọi tab vì đặt ở <App/> (giữ ref so sánh không mất khi
      đổi tab), nhưng chỉ HIỂN THỊ khi đang ở tab "Phiên Live" (active).
      ══════════════════════════════════════ */
   function OrderToasts({ active, data }) {
     const [toasts, setToasts] = useState([]);
+    const [burst,  setBurst]  = useState(0);
     // key "account::sessionId" -> {orders, sales} của lần quét trước, để tính phần tăng thêm
     const prevRef = useRef({});
 
@@ -3621,25 +3775,55 @@
       }
       if (fresh.length) {
         setToasts(prev => [...fresh, ...prev].slice(0, 20));
+        setBurst(Date.now()); // bắn pháo hoa mỗi lần phát hiện đơn nổ mới
         fresh.forEach(t => {
+          // 7.5s: bật animation "văng ra" (toastOut); 8s (sau khi animation chạy
+          // xong ~0.5s): xoá hẳn khỏi mảng toasts.
+          setTimeout(() => {
+            setToasts(prev => prev.map(x => x.id === t.id ? { ...x, leaving: true } : x));
+          }, 7500);
           setTimeout(() => setToasts(prev => prev.filter(x => x.id !== t.id)), 8000);
         });
       }
     }, [data]);
 
-    if (!active || !toasts.length) return null;
-    return <div style={{position:"fixed", top:16, right:16, zIndex:9999, display:"flex", flexDirection:"column", gap:8, maxWidth:300}}>
-      {toasts.map(t => (
-        <div key={t.id} style={{background:"var(--surface2)", border:"1px solid var(--green)", borderRadius:8, padding:"10px 12px", boxShadow:"0 6px 20px rgba(0,0,0,.35)", fontSize:12.5, color:"var(--text)", animation:"toastIn .2s ease-out"}}>
-          <div style={{fontWeight:800, color:"var(--green)", fontSize:13, marginBottom:4}}>🎉 ĐƠN NỔ RỒI CÁC CHÁU ƠI 🎉</div>
-          <div style={{fontWeight:700, color:"var(--green)"}}>
-            {t.deltaOrders>0 && <>+{fmtNum(t.deltaOrders)} đơn · </>}+{fmtVND(t.deltaSales)}
-          </div>
-          <div style={{marginTop:2, color:"var(--text-muted)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap"}}>{t.sessionTitle}</div>
-          <div style={{marginTop:2, fontSize:11, color:"var(--text-muted)"}}>{t.account}{t.owner?` · ${t.owner}`:""}</div>
+    if (!active) return null;
+    return <>
+      <Fireworks fire={burst}/>
+      {toasts.length > 0 && (
+        <div style={{position:"fixed", top:16, right:16, zIndex:9999, display:"flex", flexDirection:"column", gap:10, maxWidth:300}}>
+          {toasts.map(t => (
+            <div key={t.id} style={{
+              position:"relative", overflow:"hidden",
+              background:"linear-gradient(145deg, var(--surface3), var(--surface2))",
+              border:"1px solid var(--green)", borderRadius:12,
+              padding:"12px 14px 11px", fontSize:12.5, color:"var(--text)",
+              animation: t.leaving
+                ? "toastOut .5s cubic-bezier(.36,0,.66,-0.56) forwards"
+                : "toastIn .4s cubic-bezier(.34,1.56,.64,1), toastGlow 2.2s ease-in-out .4s infinite",
+            }}>
+              <div style={{display:"flex", alignItems:"center", gap:8, position:"relative"}}>
+                <div style={{
+                  width:28, height:28, borderRadius:"50%", flexShrink:0,
+                  background:"radial-gradient(circle at 32% 28%, #86efac, #16a34a)",
+                  display:"flex", alignItems:"center", justifyContent:"center",
+                  fontSize:15, boxShadow:"0 0 10px rgba(34,197,94,.6)",
+                  animation:"toastPop .45s cubic-bezier(.34,1.56,.64,1)",
+                }}>🧨</div>
+                <div style={{fontWeight:800, color:"var(--green)", fontSize:12.5, letterSpacing:.2}}>ĐƠN NỔ RỒI CÁC CHÁU ƠI!</div>
+              </div>
+              <div style={{marginTop:7, fontWeight:800, fontSize:17, color:"var(--green)", textShadow:"0 0 14px rgba(34,197,94,.55)", position:"relative"}}>
+                {t.deltaOrders>0 && <>+{fmtNum(t.deltaOrders)} đơn · </>}+{fmtVND(t.deltaSales)}
+              </div>
+              <div style={{marginTop:3, color:"var(--text-muted)", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap", position:"relative"}}>{t.sessionTitle}</div>
+              <div style={{marginTop:2, fontSize:11, color:"var(--text-muted)", position:"relative"}}>{t.account}{t.owner?` · ${t.owner}`:""}</div>
+              {/* thanh đếm ngược thời gian toast còn hiển thị (8s) */}
+              {!t.leaving && <div style={{position:"absolute", left:0, bottom:0, height:3, width:"100%", background:"linear-gradient(90deg, var(--green), #86efac)", animation:"toastBar 7.5s linear forwards", borderRadius:"0 0 0 2px"}}/>}
+            </div>
+          ))}
         </div>
-      ))}
-    </div>;
+      )}
+    </>;
   }
 
   function App() {
