@@ -21,8 +21,6 @@ services:
         sync: false
       - key: NEW_ORDER_MONGODB_URI
         sync: false
-      - key: LIVE_CART_TOKEN
-        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT

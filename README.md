@@ -24,24 +24,16 @@ node server.js
 
 Xem hướng dẫn deploy bên dưới. Cần set các biến môi trường Firebase trong Railway dashboard.
 
-## Live Cart Monitor (giỏ hàng live)
+## MongoDB (dùng cho 2 loại cookie)
 
-Tính năng riêng nhận dữ liệu số sản phẩm trong giỏ hàng live, đẩy lên từ app
-chạy nền `live_monitor.py`/`tray_app.py` trên các PC — lưu ở **MongoDB**
-(qua Mongoose), tách biệt với Firebase Firestore đang dùng cho các tính năng
-khác. Cần set thêm 2 biến môi trường:
+`MONGODB_URI` — connection string MongoDB (vd MongoDB Atlas), dùng cho 2
+loại cookie dán tay qua UI ("Mất Đã Thích" và "Gậy Vi Phạm", xem
+`cookieModels.js`). Thiếu biến này thì các route liên quan 2 tính năng đó
+sẽ trả lỗi 503, các tính năng khác của server vẫn hoạt động bình thường.
 
-- `MONGODB_URI` — connection string MongoDB (vd MongoDB Atlas). Thiếu biến
-  này thì mọi request tới `/api/live-cart` sẽ trả lỗi 503, các tính năng
-  khác của server vẫn hoạt động bình thường.
-- `LIVE_CART_TOKEN` — tuỳ chọn, nếu set thì các PC phải gửi đúng token này
-  qua header `Authorization: Bearer <token>` (khớp với `TRACKER_TOKEN`
-  trong file `.env` của app trên từng PC).
-
-Route:
-- `POST /api/live-cart` — PC đẩy số liệu lên (1 thiết bị = 1 bản ghi, tự
-  ghi đè bản cũ theo `device_id`).
-- `GET /api/live-cart` — dashboard đọc lại danh sách trạng thái hiện tại.
+> Tính năng Live Cart Monitor (giỏ hàng live, `/api/live-cart`) đã được gỡ
+> bỏ khỏi dashboard để giảm băng thông — route polling 15 giây/lần không
+> cache là nguồn tốn băng thông Render lớn nhất.
 
 ## Cảnh báo email khi phiên live sắp/đã quá 24h
 

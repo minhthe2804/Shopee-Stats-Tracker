@@ -10,22 +10,16 @@ import { fileURLToPath } from "url";
 import path from "path";
 import fs from "fs";
 import { syncCommissionToSheet, syncCommissionToPhuTrachSheet, formatDayLabel, readPhuTrachHistory, readOwnersFromSheet, getMissingCommissionAccounts, fillMissingCommissionValues } from "./sheetSync.js";
-import { LiveCart, connectLiveCartDb, isLiveCartDbConnected } from "./liveCartModel.js";
+import { connectLiveCartDb, isLiveCartDbConnected } from "./liveCartModel.js";
 import { NotificationCookie, ViolationCookie } from "./cookieModels.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-// Cần để đọc JSON body cho POST /api/live-cart (live_monitor.py gửi JSON).
-// Các route POST khác hiện có (/api/sync-sheet) chỉ dùng req.query nên
-// không bị ảnh hưởng bởi middleware này.
+// Cần để đọc JSON body cho các route POST dùng req.body (cookie,
+// notification-cookie, violation-cookie...).
 app.use(express.json());
-
-// LIVE_CART_TOKEN (tuỳ chọn) — nếu set, mọi request POST /api/live-cart phải
-// kèm header Authorization: Bearer <token> đúng giá trị này. Khớp với
-// TRACKER_TOKEN trong .env của live_monitor.py/tray_app.py trên các PC.
-const LIVE_CART_TOKEN = process.env.LIVE_CART_TOKEN || "";
 
 await connectLiveCartDb();
 
@@ -1456,111 +1450,6 @@ async function saveProductSnapshot(accountKey, sessionId, products, dateVN, sess
 
 // ── Routes ───────────────────────────────────────────────────────────────────
 app.use(express.static(path.join(__dirname, "public")));
-
-// ── LIVE CART (giỏ hàng live) ────────────────────────────────────────────────
-// Nhận dữ liệu đẩy lên từ live_monitor.py/tray_app.py chạy trên các PC (mỗi
-// PC quét nhiều máy Android qua ADB), lưu vào MongoDB — mỗi thiết bị 1 bản ghi
-// trạng thái mới nhất (upsert theo deviceId = "<pc_name>-<serial>").
-
-// PC đẩy số liệu lên — body: { pc_name, device_id, serial, shopee_account, cart_count, captured_at }
-app.post("/api/live-cart", async (req, res) => {
-    if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
-    }
-    if (LIVE_CART_TOKEN) {
-        const auth = req.headers.authorization || "";
-        if (auth !== `Bearer ${LIVE_CART_TOKEN}`) {
-            return res.status(401).json({ success: false, error: "Token không hợp lệ" });
-        }
-    }
-    try {
-        const {
-            pc_name, device_id, serial, shopee_account,
-            owner: bodyOwner, box_name, machine_no, is_live, cart_count, captured_at,
-        } = req.body || {};
-        if (!device_id) {
-            return res.status(400).json({ success: false, error: "Thiếu device_id" });
-        }
-        // PC bản cũ chưa gửi is_live -> coi như hành vi cũ (có cart_count = đang live).
-        const isLive = typeof is_live === "boolean" ? is_live : (cart_count != null);
-        // isLive=false là PC chủ động báo "hết live" -> cartCount PHẢI null,
-        // không tin cart_count gửi kèm (không nên có, nhưng phòng hờ PC lỗi).
-        const cartCount = isLive && cart_count != null ? Number(cart_count) : null;
-        await LiveCart.findOneAndUpdate(
-            { deviceId: device_id },
-            {
-                deviceId:      device_id,
-                pcName:        pc_name || "",
-                serial:        serial || "",
-                shopeeAccount: shopee_account || "",
-                // getOwner() tự đồng bộ từ tab PHỤ TRÁCH mỗi 10' (xem refreshOwnersFromSheet
-                // phía trên) nên là nguồn ưu tiên — không còn phụ thuộc cả 4 PC phải chạy
-                // bản mới mới có owner đúng; bodyOwner chỉ còn là dự phòng.
-                owner:         getOwner(shopee_account) || (typeof bodyOwner === "string" && bodyOwner.trim()) || null,
-                // PC đã khớp qua Xiaowei WS (y het Xiaowei Finder) thì gửi thẳng
-                // box/machine thật-time; không khớp (box_name/machine_no rỗng/undefined)
-                // thì GIỮ NGUYÊN giá trị cũ trong DB (đừng ghi đè bằng null) — máy
-                // tạm thời không lấy được tag không có nghĩa là nó đổi chỗ.
-                ...(typeof box_name === "string" && box_name.trim() ? { boxName: box_name.trim() } : {}),
-                ...(typeof machine_no === "string" && machine_no.trim() ? { machineNo: machine_no.trim() } : {}),
-                isLive,
-                cartCount,
-                capturedAt:    captured_at ? new Date(captured_at) : new Date(),
-            },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
-        );
-        res.json({ success: true });
-    } catch (err) {
-        console.error("❌ Lỗi lưu live-cart:", err);
-        res.status(500).json({ success: false, error: err.message });
-    }
-});
-
-// Dashboard đọc lại danh sách trạng thái hiện tại của mọi thiết bị
-app.get("/api/live-cart", async (req, res) => {
-    if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
-    }
-    try {
-        // Máy đang live lên trước, máy đã hết live rơi xuống dưới — sort thẳng
-        // theo cartCount sẽ để số CŨ của máy vừa hết live (cartCount trước khi
-        // có field isLive) lẫn vào đầu danh sách như đang live thật.
-        const docs = await LiveCart.find({}).sort({ isLive: -1, cartCount: -1, updatedAt: -1 }).lean();
-        const data = docs.map((d) => {
-            // GIỎ CỐ ĐỊNH của account (cột "GIỎ" tab PHỤ TRÁCH, qua getCart() —
-            // CÙNG một bộ nhớ đệm đồng bộ mỗi 10' đang dùng cho tab Thống Kê,
-            // KHÔNG đọc/ghi gì thêm vào Sheet — so sánh với số thực tế đọc được
-            // từ máy để tính "thiếu", tính và hiển thị TRÊN WEB mà thôi.
-            const baselineRaw = getCart(d.shopeeAccount);
-            const cartBaseline = baselineRaw != null && baselineRaw !== "" && !isNaN(Number(baselineRaw))
-                ? Number(baselineRaw) : null;
-            // Chỉ tính thiếu khi ĐANG LIVE (có số thật) và sheet có giỏ cố định
-            // cho account đó — máy không live hoặc account chưa gán GIỎ thì
-            // không đủ cơ sở để kết luận "thiếu", trả null thay vì đoán.
-            const shortage = (d.isLive && d.cartCount != null && cartBaseline != null)
-                ? cartBaseline - d.cartCount : null;
-            return {
-                deviceId:      d.deviceId,
-                pcName:        d.pcName,
-                serial:        d.serial,
-                shopeeAccount: d.shopeeAccount,
-                owner:         d.owner,
-                boxName:       d.boxName,
-                machineNo:     d.machineNo,
-                isLive:        d.isLive,
-                cartCount:     d.cartCount,
-                cartBaseline,
-                shortage,
-                capturedAt:    d.capturedAt,
-                updatedAt:     d.updatedAt,
-            };
-        });
-        res.json({ success: true, data, fetchedAt: Date.now() });
-    } catch (err) {
-        console.error("❌ Lỗi đọc live-cart:", err);
-        res.status(500).json({ success: false, error: err.message });
-    }
-});
 
 // Phiên live stats
 app.get("/api/stats", async (req, res) => {
