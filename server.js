@@ -9,7 +9,7 @@ import { getFirestore, collection, getDocs, getDocsFromServer, query, doc, setDo
 import { fileURLToPath } from "url";
 import path from "path";
 import fs from "fs";
-import { syncCommissionToSheet, syncCommissionToPhuTrachSheet, formatDayLabel, readPhuTrachHistory, readOwnersFromSheet, getMissingCommissionAccounts, fillMissingCommissionValues } from "./sheetSync.js";
+import { syncCommissionToSheet, syncCommissionToPhuTrachSheet, formatDayLabel, readPhuTrachHistory, readOwnersFromSheet, getMissingCommissionAccounts, fillMissingCommissionValues, syncCommissionVideoToSheet, getMissingCommissionVideoAccounts, fillMissingCommissionVideoValues } from "./sheetSync.js";
 import { connectLiveCartDb, isLiveCartDbConnected } from "./liveCartModel.js";
 import { NotificationCookie, ViolationCookie } from "./cookieModels.js";
 
@@ -286,13 +286,15 @@ app.get("/api/owners-debug", async (req, res) => {
 // ── Người phụ trách tài khoản Shopee Video ───────────────────────────────────
 // owners_video.json: { "accountKey": "TÊN NGƯỜI PHỤ TRÁCH VIDEO", ... }
 // Đây là mapping RIÊNG cho phần hoa hồng đến từ nguồn "Shopee Video" — tách biệt
-// với OWNERS (người phụ trách hoa hồng livestream) ở trên.
+// với OWNERS (người phụ trách hoa hồng livestream) ở trên. Chỉ dùng để HIỂN THỊ
+// tên phụ trách trên dashboard, không liên quan gì đến việc đồng bộ hoa hồng
+// Video lên sheet (việc đó tự đọc account trực tiếp từ tab VIDEO lúc đồng bộ).
 let OWNERS_VIDEO = {};
 try {
     OWNERS_VIDEO = JSON.parse(fs.readFileSync(path.join(__dirname, "owners_video.json"), "utf-8"));
     console.log(`✅ Đã tải ${Object.keys(OWNERS_VIDEO).length} mapping người phụ trách Shopee Video`);
 } catch {
-    console.warn("⚠️  Không tìm thấy owners_video.json — bỏ qua, mọi tài khoản sẽ không có người phụ trách video");
+    console.warn("⚠️  Không tìm thấy owners_video.json — bỏ qua");
 }
 const getOwnerVideo = (key) => OWNERS_VIDEO[key] || null;
 
@@ -1757,6 +1759,54 @@ app.post("/api/sync-sheet", async (req, res) => {
     }
 });
 
+// ── Đồng bộ hoa hồng VIDEO lên tab "VIDEO" ───────────────────────────────────
+// TÁCH BIỆT HOÀN TOÀN với runDailySheetSync/tab PHỤ TRÁCH ở trên: cron riêng,
+// endpoint riêng, và syncCommissionVideoToSheet() (sheetSync.js) ghi thẳng vào
+// tab VIDEO — không đụng tới tab HH hay tab PHỤ TRÁCH. Tab VIDEO không có cột
+// mốc "Tổng" nên cột ngày mới chỉ APPEND vào cuối (xem chú thích trong
+// syncCommissionVideoToSheet). Dùng lại commissionVideo đã có sẵn trong
+// getCommissionForDate() (CÙNG 1 lần gọi API Shopee với luồng Live/HH — không
+// tốn thêm request nào tới Shopee).
+async function runDailyVideoSheetSync(dateOverride = null) {
+    const { iso, display } = dateOverride
+        ? { iso: dateOverride, display: dateOverride.split("-").reverse().join("/") }
+        : yesterdayVN();
+    const dayLabel = formatDayLabel(iso);
+
+    console.log(`🔄 [Video] Đồng bộ Sheet: lấy hoa hồng Video ngày ${iso} (hiển thị ${display}, nhãn cột ${dayLabel})...`);
+    const { data } = await getCommissionForDate(iso, true);
+
+    const valuesByAccount = {};
+    for (const acc of data) {
+        if (acc.error) continue; // lỗi (hết hạn cookie/chưa add cookie...) -> để trống, không ghi "0" giả
+        valuesByAccount[acc.key] = acc.commissionVideo || 0;
+    }
+
+    const result = await syncCommissionVideoToSheet(dayLabel, valuesByAccount);
+    console.log(`✅ [Video] Đã ghi cột ${result.column} (${result.isNewColumn ? "mới" : "đã có sẵn"}) trong tab VIDEO: khớp ${result.matched}/${result.rows} tài khoản`);
+
+    return { date: display, dayLabel, ...result };
+}
+
+// Chạy 9h05 sáng mỗi ngày theo giờ Việt Nam (5 phút sau cron Live ở trên, để
+// tránh dồn 2 đợt gọi Shopee cùng 1 thời điểm) — lấy hoa hồng Video NGÀY HÔM QUA.
+cron.schedule("5 9 * * *", () => {
+    runDailyVideoSheetSync().catch(err => console.error("❌ [Video] Lỗi đồng bộ Sheet (cron):", err.message));
+}, { timezone: "Asia/Ho_Chi_Minh" });
+
+// Kích hoạt thủ công để test ngay, không cần chờ 9h05 sáng.
+// Gọi: POST /api/sync-sheet-video  (mặc định lấy hôm qua)
+//      POST /api/sync-sheet-video?date=2026-12-14  (chỉ định ngày cụ thể, dạng yyyy-mm-dd)
+app.post("/api/sync-sheet-video", async (req, res) => {
+    try {
+        const result = await runDailyVideoSheetSync(req.query.date || null);
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error("❌ [Video] Lỗi đồng bộ Sheet Video (thủ công):", err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
 // ── Điền hoa hồng CÒN THIẾU cho 1 ngày cụ thể ───────────────────────────────
 // Khác với runDailySheetSync (gọi API Shopee cho TOÀN BỘ tài khoản rồi ghi đè
 // toàn bộ cột của 1 ngày), hàm này dùng khi 1 ngày ĐÃ đồng bộ xong nhưng một
@@ -1859,6 +1909,98 @@ app.post("/api/sync-sheet-missing", async (req, res) => {
         res.json({ success: true, ...result });
     } catch (err) {
         console.error("❌ Lỗi điền hoa hồng còn thiếu:", err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// ── Điền hoa hồng VIDEO CÒN THIẾU cho 1 ngày cụ thể ─────────────────────────
+// Bản tương đương của runMissingCommissionSync() ở trên, nhưng cho tab VIDEO
+// — TÁCH RIÊNG HOÀN TOÀN với bản Live (hàm riêng, endpoint riêng), dùng
+// commissionVideo thay vì commissionLive khi ghi lại vào sheet.
+async function runMissingCommissionVideoSync(dateStr) {
+    if (!dateStr) throw new Error("Thiếu tham số date (dạng yyyy-mm-dd)");
+    const dayLabel = formatDayLabel(dateStr);
+
+    const missing = await getMissingCommissionVideoAccounts(dayLabel);
+    if (!missing) {
+        return { date: dateStr, dayLabel, found: false, message: `Chưa có cột ngày ${dayLabel} trong tab VIDEO — cần đồng bộ đầy đủ ngày đó trước (POST /api/sync-sheet-video)` };
+    }
+    if (missing.accounts.length === 0) {
+        return { date: dateStr, dayLabel, found: true, missingCount: 0, attempted: 0, filled: 0, stillError: 0, message: "Không có tài khoản nào bị trống ở ngày này" };
+    }
+
+    const { start, end } = dayRange(dateStr);
+    const allAccounts = await getAccountsFromFirestore();
+
+    const byNormKey = new Map();
+    for (const a of allAccounts) byNormKey.set(normKey(a.key), a);
+
+    const targets = []; // [{ firestoreAccount, sheetAccount }]
+    const notFoundInFirestore = [];
+    for (const sheetAccount of missing.accounts) {
+        const match = byNormKey.get(normKey(sheetAccount));
+        if (match) targets.push({ firestoreAccount: match, sheetAccount });
+        else notFoundInFirestore.push(sheetAccount);
+    }
+
+    console.log(`🔄 [Video Điền thiếu] Ngày ${dayLabel}: đang trống ${missing.accounts.length} tài khoản, khớp được ${targets.length} với Firestore (${notFoundInFirestore.length} không khớp)...`);
+    const settled = await runPool(targets, (t) => fetchAccountCommission(t.firestoreAccount, start, end), CONCURRENCY, commBackoff);
+
+    const valuesByAccount = {};
+    let stillError = 0;
+    for (let i = 0; i < settled.length; i++) {
+        const r = settled[i];
+        const sheetAccount = targets[i].sheetAccount;
+        if (!r || r.error) { stillError++; continue; }
+        valuesByAccount[sheetAccount] = r.commissionVideo ?? 0;
+    }
+
+    const { filled, notFoundInSheet } = await fillMissingCommissionVideoValues(dayLabel, valuesByAccount);
+    console.log(`✅ [Video Điền thiếu] Ngày ${dayLabel}: điền được ${filled}/${missing.accounts.length}, còn ${stillError} vẫn lỗi, ${notFoundInFirestore.length} không khớp Firestore`);
+
+    return {
+        date: dateStr, dayLabel, found: true,
+        missingCount: missing.accounts.length,
+        attempted: targets.length,
+        filled, stillError,
+        notFoundInFirestore,
+        notFoundInSheet,
+    };
+}
+
+// Kiểm tra trước (không gọi API Shopee): ngày này đang trống hoa hồng Video
+// những tài khoản nào? GET /api/missing-commission-video?date=2026-10-09
+app.get("/api/missing-commission-video", async (req, res) => {
+    try {
+        const { date } = req.query;
+        if (!date) return res.status(400).json({ success: false, error: "Thiếu tham số date (dạng yyyy-mm-dd)" });
+        const dayLabel = formatDayLabel(date);
+        const missing = await getMissingCommissionVideoAccounts(dayLabel);
+        if (!missing) return res.json({ success: true, date, dayLabel, found: false, count: 0, accounts: [] });
+
+        const allAccounts = await getAccountsFromFirestore();
+        const normSet = new Set(allAccounts.map((a) => normKey(a.key)));
+        const notFoundInFirestore = missing.accounts.filter((acc) => !normSet.has(normKey(acc)));
+
+        res.json({
+            success: true, date, dayLabel, found: true,
+            count: missing.accounts.length,
+            accounts: missing.accounts,
+            notFoundInFirestore,
+        });
+    } catch (err) {
+        console.error(err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+// Điền hoa hồng Video còn thiếu — POST /api/sync-sheet-video-missing?date=2026-10-09
+app.post("/api/sync-sheet-video-missing", async (req, res) => {
+    try {
+        const result = await runMissingCommissionVideoSync(req.query.date);
+        res.json({ success: true, ...result });
+    } catch (err) {
+        console.error("❌ Lỗi điền hoa hồng Video còn thiếu:", err);
         res.status(500).json({ success: false, error: err.message });
     }
 });

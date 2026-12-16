@@ -466,3 +466,134 @@ export async function fillMissingCommissionValues(
     }
     return { filled: data.length, notFoundInSheet: [...remaining] };
 }
+
+// ══════════════════════════════════════════════════════════════════════════
+// ĐỒNG BỘ HOA HỒNG VIDEO — tab "VIDEO", TÁCH BIỆT HOÀN TOÀN với luồng Live
+// (syncCommissionToSheet/syncCommissionToPhuTrachSheet ở trên, tab HH/PHỤ
+// TRÁCH). Khác biệt quan trọng so với tab PHỤ TRÁCH:
+//   - Tab VIDEO KHÔNG có cột mốc "Tổng" (hay bất kỳ cột mốc nào) ở cuối —
+//     cột ngày mới vì vậy chỉ được APPEND vào ngay sau cột cuối cùng đang có
+//     dữ liệu, KHÔNG insertDimension/chèn giữa chừng như tab PHỤ TRÁCH.
+//   - Ghi THẲNG giá trị hoa hồng Video (không qua công thức VLOOKUP tra cứu
+//     từ tab HH rồi mới đóng băng) — vì số liệu đã có sẵn trong tay lúc gọi
+//     hàm này (lấy từ getCommissionForDate() ở server.js), không cần lưu một
+//     bảng nguồn trung gian nào khác.
+//   - Danh sách tài khoản để ghi LẤY TỪ CHÍNH cột "ACCOUNT" của tab VIDEO
+//     (không phải owners.json/owners_video.json) — tài khoản nào có dòng
+//     trong tab VIDEO thì mới được ghi số liệu cho dòng đó.
+// ══════════════════════════════════════════════════════════════════════════
+
+/**
+ * Ghi/ghi-đè 1 cột ngày hoa hồng Video vào tab "VIDEO".
+ *
+ * @param {string} dayLabel - nhãn ngày làm tiêu đề cột, "dd.mm" (vd "14.12").
+ *   So khớp cột đã tồn tại theo GIÁ TRỊ SỐ ngày/tháng (qua extractDayMonth),
+ *   nên vẫn nhận diện đúng các cột đang có sẵn dù đang ghi không-zero-pad
+ *   (vd "1.12" thay vì "01.12").
+ * @param {Record<string, number>} valuesByAccount - key: account (chưa chuẩn
+ *   hoá), value: hoa hồng Video của account đó trong ngày. Account nào không
+ *   có trong đây sẽ được để TRỐNG ở cột ngày này (không ghi "0" giả).
+ * @returns {{column:string, isNewColumn:boolean, rows:number, matched:number}}
+ */
+export async function syncCommissionVideoToSheet(
+    dayLabel, valuesByAccount, tabName = "VIDEO", accountHeader = "ACCOUNT"
+) {
+    const sheets = await getSheets();
+
+    // 1. Vị trí cột ACCOUNT + toàn bộ header hàng 1 hiện có (kể cả các cột ẩn
+    // như T7..T11 hay các cột ngày đã có — đều KHÔNG bị đụng tới, chỉ dùng để
+    // biết cột cuối cùng đang dùng ở đâu).
+    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+    const row1Values = row1Res.data.values?.[0] || [];
+    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
+    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
+    const accountColLetter = colLetter(accountColIdx0 + 1);
+
+    // 2. Tìm cột ngày đã tồn tại sẵn (đồng bộ lại cùng 1 ngày thì dùng lại,
+    // không tạo cột trùng) — bỏ qua cột ACCOUNT, các cột khác (T7..T11...)
+    // không khớp định dạng ngày nên extractDayMonth() tự trả về null, an toàn.
+    const target = extractDayMonth(dayLabel);
+    if (!target) throw new Error(`dayLabel không hợp lệ: "${dayLabel}"`);
+    let dayColIdx0 = -1;
+    for (let i = 0; i < row1Values.length; i++) {
+        if (i === accountColIdx0) continue;
+        const parsed = extractDayMonth(row1Values[i]);
+        if (!parsed) continue;
+        const sameDay = parsed.day === target.day;
+        const sameMonth = parsed.month == null || target.month == null || parsed.month === target.month;
+        if (sameDay && sameMonth) { dayColIdx0 = i; break; }
+    }
+    // Không có sẵn -> APPEND ngay sau cột cuối cùng đang dùng (row1Values.length
+    // là số cột đã có header, nên cột kế tiếp theo index 0-based chính là đó).
+    const isNewColumn = dayColIdx0 === -1;
+    if (isNewColumn) dayColIdx0 = row1Values.length;
+    const dayCol = colLetter(dayColIdx0 + 1);
+
+    // 3. Danh sách tài khoản — đọc thẳng từ cột ACCOUNT của tab VIDEO.
+    const accountColRes = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+    });
+    const accountRows = (accountColRes.data.values || []).map((r) => (r[0] || "").trim());
+    if (accountRows.length === 0) return { column: dayCol, isNewColumn, rows: 0, matched: 0 };
+
+    // 4. Ghi header (nếu là cột mới) + giá trị từng dòng — khớp account theo
+    // kiểu đã chuẩn hoá (bỏ khoảng trắng thừa + không phân biệt hoa/thường),
+    // giống hệt cách getOwner() ở server.js đang làm cho luồng Live.
+    const normKey = (k) => String(k || "").trim().toLowerCase();
+    const normMap = {};
+    for (const [k, v] of Object.entries(valuesByAccount)) normMap[normKey(k)] = v;
+
+    const data = [];
+    if (isNewColumn) data.push({ range: `${tabName}!${dayCol}1`, values: [[dayLabel]] });
+
+    let matched = 0;
+    for (let i = 0; i < accountRows.length; i++) {
+        const account = accountRows[i];
+        if (!account) continue; // dòng trống trong sheet, bỏ qua
+        const rowNum = i + 2;
+        const raw = normMap[normKey(account)];
+        const val = raw == null ? "" : raw; // không có số liệu (lỗi/chưa add cookie) -> để trống
+        if (raw != null) matched++;
+        data.push({ range: `${tabName}!${dayCol}${rowNum}`, values: [[val]] });
+    }
+    await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: SPREADSHEET_ID,
+        requestBody: { valueInputOption: "USER_ENTERED", data },
+    });
+
+    return { column: dayCol, isNewColumn, rows: accountRows.length, matched };
+}
+
+// ── Điền hoa hồng Video CÒN THIẾU cho 1 ngày đã đồng bộ ─────────────────────
+// Bản tương đương của getMissingCommissionAccounts/fillMissingCommissionValues
+// ở trên, nhưng cho tab "VIDEO" — TÁCH RIÊNG tên hàm/endpoint với bản Live,
+// dù tái dùng chung findDayColumn() (truyền anchorHeader = null vì tab VIDEO
+// không có cột mốc "Tổng" để bỏ qua).
+
+/**
+ * Tìm những tài khoản đang bị TRỐNG hoa hồng Video ở cột ngày `dayLabel`
+ * trong tab VIDEO (ô trống do cookie lỗi lúc đồng bộ).
+ *
+ * @param {string} dayLabel - "dd.mm", vd "14.12"
+ * @returns {null | {dayColumn:string, accounts:string[]}} null nếu ngày đó
+ *          chưa từng được đồng bộ (chưa có cột trong tab VIDEO)
+ */
+export async function getMissingCommissionVideoAccounts(
+    dayLabel, tabName = "VIDEO", accountHeader = "ACCOUNT"
+) {
+    return getMissingCommissionAccounts(dayLabel, tabName, accountHeader, null);
+}
+
+/**
+ * Điền hoa hồng Video CHỈ cho những tài khoản có mặt trong `valuesByAccount`,
+ * vào cột ngày `dayLabel` ĐÃ CÓ SẴN trong tab VIDEO.
+ *
+ * @param {string} dayLabel
+ * @param {Record<string, number>} valuesByAccount - key: account, value: số hoa hồng video
+ * @returns {{filled:number, notFoundInSheet:string[]}}
+ */
+export async function fillMissingCommissionVideoValues(
+    dayLabel, valuesByAccount, tabName = "VIDEO", accountHeader = "ACCOUNT"
+) {
+    return fillMissingCommissionValues(dayLabel, valuesByAccount, tabName, accountHeader, null);
+}

@@ -1734,6 +1734,10 @@
     const [spinning,      setSpinning]     = useState(false);
     const [sheetSyncState,setSheetSyncState] = useState("idle"); // idle | syncing | ok | err
     const [sheetSyncMsg,  setSheetSyncMsg]   = useState("");
+    // Đồng bộ hoa hồng VIDEO lên tab "VIDEO" — TÁCH BIỆT HOÀN TOÀN với đồng bộ
+    // Live ở trên (state riêng, nút riêng, gọi endpoint riêng /api/sync-sheet-video).
+    const [sheetSyncVideoState,setSheetSyncVideoState] = useState("idle"); // idle | syncing | ok | err
+    const [sheetSyncVideoMsg,  setSheetSyncVideoMsg]   = useState("");
 
     // ── Bảng "Theo ngày" (tài khoản × ngày, giống cột trên Sheet) ────────────
     const [viewMode,      setViewMode]      = useState("orders"); // "orders" | "matrix" — chỉ áp dụng khi mode==="range"
@@ -1803,7 +1807,7 @@
       }
     }, [mode, date]);
 
-    useEffect(() => { setSheetSyncState("idle"); setSheetSyncMsg(""); }, [date]);
+    useEffect(() => { setSheetSyncState("idle"); setSheetSyncMsg(""); setSheetSyncVideoState("idle"); setSheetSyncVideoMsg(""); }, [date]);
 
     // Đồng bộ TẤT CẢ tài khoản (của ngày `date`) lên Sheet — ghi snapshot tab HH
     // rồi tính + đóng băng 1 cột trong tab PHỤ TRÁCH, dùng chung hàm với cron 9h sáng.
@@ -1817,6 +1821,21 @@
         setSheetSyncMsg(`Đã đồng bộ ${json.phuTrach?.rows ?? 0} tài khoản lên cột ${json.dayLabel} (tab PHỤ TRÁCH)`);
       } catch (e) {
         setSheetSyncState("err"); setSheetSyncMsg(e.message);
+      }
+    };
+
+    // Đồng bộ hoa hồng VIDEO (của ngày `date`) lên tab "VIDEO" — TÁCH RIÊNG HOÀN TOÀN
+    // với đồng bộ Live ở trên: state riêng, endpoint riêng (/api/sync-sheet-video).
+    const handleSyncVideoToSheet = async () => {
+      setSheetSyncVideoState("syncing"); setSheetSyncVideoMsg("");
+      try {
+        const res = await fetch(`/api/sync-sheet-video?date=${date}`, { method: "POST" });
+        const json = await res.json();
+        if (!json.success) throw new Error(json.error);
+        setSheetSyncVideoState("ok");
+        setSheetSyncVideoMsg(`Đã đồng bộ ${json.matched ?? 0}/${json.rows ?? 0} tài khoản lên cột ${json.dayLabel} (tab VIDEO)`);
+      } catch (e) {
+        setSheetSyncVideoState("err"); setSheetSyncVideoMsg(e.message);
       }
     };
 
@@ -2026,15 +2045,29 @@
             borderColor: sheetSyncState==="ok" ? "var(--green)" : sheetSyncState==="err" ? "var(--red)" : "var(--orange)",
             color:       sheetSyncState==="ok" ? "var(--green)" : sheetSyncState==="err" ? "var(--red)" : "var(--orange)",
           }}
-          title="Lấy hoa hồng tất cả tài khoản của ngày này rồi ghi lên tab HH + PHỤ TRÁCH trên Google Sheet"
+          title="Lấy hoa hồng Live tất cả tài khoản của ngày này rồi ghi lên tab HH + PHỤ TRÁCH trên Google Sheet"
         >
-          {sheetSyncState==="syncing" ? "Đang đồng bộ..." : sheetSyncState==="ok" ? "✅ Đã đồng bộ Sheet" : sheetSyncState==="err" ? "⚠ Lỗi đồng bộ" : "📤 Đồng bộ tất cả lên Sheet"}
+          {sheetSyncState==="syncing" ? "Đang đồng bộ..." : sheetSyncState==="ok" ? "✅ Đã đồng bộ hoa hồng Live" : sheetSyncState==="err" ? "⚠ Lỗi đồng bộ" : "📤 Đồng bộ hoa hồng Live"}
+        </button>
+        <button
+          className="refresh-btn"
+          onClick={handleSyncVideoToSheet}
+          disabled={sheetSyncVideoState==="syncing"}
+          style={{
+            marginLeft:4,
+            borderColor: sheetSyncVideoState==="ok" ? "var(--green)" : sheetSyncVideoState==="err" ? "var(--red)" : "var(--orange)",
+            color:       sheetSyncVideoState==="ok" ? "var(--green)" : sheetSyncVideoState==="err" ? "var(--red)" : "var(--orange)",
+          }}
+          title="Lấy hoa hồng VIDEO tất cả tài khoản của ngày này rồi ghi lên tab VIDEO trên Google Sheet (tách riêng với đồng bộ Live)"
+        >
+          {sheetSyncVideoState==="syncing" ? "Đang đồng bộ..." : sheetSyncVideoState==="ok" ? "✅ Đã đồng bộ hoa hồng Video" : sheetSyncVideoState==="err" ? "⚠ Lỗi đồng bộ" : "📤 Đồng bộ hoa hồng Video"}
         </button>
         {fetchedAt && <span className="header-time">
           {cached && <span style={{marginRight:6,fontSize:11,background:"var(--surface2)",border:"1px solid var(--border2)",borderRadius:4,padding:"2px 6px",color:"var(--text-muted)"}}>cache</span>}
           {new Date(fetchedAt).toLocaleTimeString("vi-VN")}
         </span>}
         {sheetSyncMsg && <span style={{fontSize:11.5, color: sheetSyncState==="err" ? "var(--red)" : "var(--text-muted)"}}>{sheetSyncMsg}</span>}
+        {sheetSyncVideoMsg && <span style={{fontSize:11.5, color: sheetSyncVideoState==="err" ? "var(--red)" : "var(--text-muted)"}}>{sheetSyncVideoMsg}</span>}
       </div> : <div className="comm-date-bar">
         <span className="comm-date-label">Từ:</span>
         <input type="date" className="date-input" value={rangeFrom} max={todayVN()} onChange={e=>setRangeFrom(e.target.value)} style={{fontSize:13, padding:"5px 12px"}}/>
@@ -2781,6 +2814,92 @@
       {checkResult && <div style={{marginTop:12, fontSize:12.5, color:"var(--text-dim)", lineHeight:1.6}}>
         {!checkResult.found
           ? <>Chưa có cột ngày <b>{checkResult.dayLabel}</b> trong tab PHỤ TRÁCH — ngày này chưa từng đồng bộ.</>
+          : checkResult.count === 0
+            ? <>Ngày <b>{checkResult.dayLabel}</b> không có tài khoản nào bị trống. ✅</>
+            : <>Ngày <b>{checkResult.dayLabel}</b> đang trống <b style={{color:"var(--orange)"}}>{checkResult.count}</b> tài khoản:{" "}
+                {checkResult.accounts.slice(0,25).join(", ")}
+                {checkResult.accounts.length>25 ? `, +${checkResult.accounts.length-25} nữa...` : ""}
+                {checkResult.notFoundInFirestore?.length > 0 && <div style={{marginTop:6, color:"var(--red)"}}>
+                  ⚠ {checkResult.notFoundInFirestore.length} trong số này KHÔNG khớp được tài khoản nào trong Firestore
+                  (kể cả sau khi bỏ qua hoa/thường) — bấm "Điền ngay" sẽ không giúp được, cần kiểm tra tên tài khoản tay:{" "}
+                  {checkResult.notFoundInFirestore.join(", ")}
+                </div>}
+              </>}
+      </div>}
+
+      {fillResult && <div style={{marginTop:12, fontSize:12.5, color:"var(--text-dim)", lineHeight:1.6}}>
+        {!fillResult.found
+          ? fillResult.message
+          : fillResult.missingCount === 0
+            ? "Không có tài khoản nào bị trống ở ngày này."
+            : <>Đã gọi lại API cho <b>{fillResult.attempted}</b>/{fillResult.missingCount} tài khoản đang trống ở ngày <b>{fillResult.dayLabel}</b> →
+                điền được <b style={{color:"var(--green)"}}>{fillResult.filled}</b>,
+                còn <b style={{color:"var(--red)"}}>{fillResult.stillError}</b> vẫn lỗi cookie.
+                {fillResult.notFoundInFirestore?.length > 0 && <div style={{marginTop:4, color:"var(--red)"}}>
+                  ⚠ {fillResult.notFoundInFirestore.length} tài khoản không khớp Firestore (bỏ qua, không gọi API): {fillResult.notFoundInFirestore.join(", ")}
+                </div>}
+                {fillResult.notFoundInSheet?.length > 0 && <div style={{marginTop:4, color:"var(--red)"}}>
+                  ⚠ {fillResult.notFoundInSheet.length} tài khoản fetch xong nhưng không thấy lại trên sheet lúc ghi: {fillResult.notFoundInSheet.join(", ")}
+                </div>}
+              </>}
+      </div>}
+    </div>;
+  }
+
+  /* ── BÁO CÁO: ĐIỀN HOA HỒNG VIDEO CÒN THIẾU CHO 1 NGÀY ──
+     Bản tương đương của FillMissingCommissionCard ở trên, nhưng cho tab VIDEO
+     — TÁCH RIÊNG HOÀN TOÀN (state riêng, gọi endpoint riêng /api/missing-
+     commission-video và /api/sync-sheet-video-missing), không đụng gì tới
+     luồng Live/tab PHỤ TRÁCH ở trên. ── */
+  function FillMissingCommissionVideoCard() {
+    const [date, setDate] = useState(() => offsetDate(todayVN(), -1));
+    const [checking, setChecking] = useState(false);
+    const [filling, setFilling] = useState(false);
+    const [checkResult, setCheckResult] = useState(null);
+    const [fillResult, setFillResult] = useState(null);
+    const [errMsg, setErrMsg] = useState("");
+
+    const handleCheck = async () => {
+      setChecking(true); setErrMsg(""); setFillResult(null);
+      try {
+        const res = await fetch(`/api/missing-commission-video?date=${date}`);
+        const json = await res.json();
+        if (!json.success) throw new Error(json.error);
+        setCheckResult(json);
+      } catch (e) { setErrMsg(e.message); }
+      finally { setChecking(false); }
+    };
+
+    const handleFill = async () => {
+      setFilling(true); setErrMsg("");
+      try {
+        const res = await fetch(`/api/sync-sheet-video-missing?date=${date}`, { method: "POST" });
+        const json = await res.json();
+        if (!json.success) throw new Error(json.error);
+        setFillResult(json);
+        setCheckResult(null);
+      } catch (e) { setErrMsg(e.message); }
+      finally { setFilling(false); }
+    };
+
+    return <div className="report-section">
+      <div className="report-section-title">🔧 Điền hoa hồng Video còn thiếu</div>
+      <div className="report-section-sub">
+        Giống hệt chức năng ở trên nhưng cho tab VIDEO trên Google Sheet — chọn 1 ngày
+        ĐÃ đồng bộ Video nhưng còn vài tài khoản bị trống (cookie hết hạn lúc đó).
+        Sau khi cập nhật lại cookie cho các tài khoản đó, bấm "Điền ngay" — chỉ những
+        tài khoản đang trống mới được gọi lại API và ghi vào ô, các tài khoản khác giữ nguyên.
+      </div>
+      <div style={{display:"flex", gap:10, alignItems:"center", flexWrap:"wrap"}}>
+        <input type="date" className="date-input" value={date} max={todayVN()} onChange={e=>{setDate(e.target.value); setCheckResult(null); setFillResult(null); setErrMsg("");}}/>
+        <button className="refresh-btn" onClick={handleCheck} disabled={checking}>{checking ? "Đang kiểm tra..." : "🔍 Kiểm tra"}</button>
+        <button className="refresh-btn" onClick={handleFill} disabled={filling} style={{borderColor:"var(--orange)", color:"var(--orange)"}}>{filling ? "Đang điền..." : "⚡ Điền ngay"}</button>
+        {errMsg && <span style={{color:"var(--red)", fontSize:12}}>⚠ {errMsg}</span>}
+      </div>
+
+      {checkResult && <div style={{marginTop:12, fontSize:12.5, color:"var(--text-dim)", lineHeight:1.6}}>
+        {!checkResult.found
+          ? <>Chưa có cột ngày <b>{checkResult.dayLabel}</b> trong tab VIDEO — ngày này chưa từng đồng bộ Video.</>
           : checkResult.count === 0
             ? <>Ngày <b>{checkResult.dayLabel}</b> không có tài khoản nào bị trống. ✅</>
             : <>Ngày <b>{checkResult.dayLabel}</b> đang trống <b style={{color:"var(--orange)"}}>{checkResult.count}</b> tài khoản:{" "}
@@ -3723,7 +3842,7 @@
         {tab==="live"        && <LiveTab data={data}/>}
         {tab==="commission"  && <CommissionTab/>}
         {tab==="reports"     && <ReportsTab/>}
-        {tab==="fillmissing" && <FillMissingCommissionCard/>}
+        {tab==="fillmissing" && <><FillMissingCommissionCard/><FillMissingCommissionVideoCard/></>}
         {tab==="authstatus"  && <AuthStatusTab/>}
         {tab==="violations"  && <ViolationsTab/>}
       </div>
