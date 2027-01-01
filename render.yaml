@@ -1,37 +1,39 @@
 services:
-  - type: web
-    name: shopee-creator-stats
-    env: node
-    buildCommand: npm install
-    startCommand: node server.js
-    envVars:
-      - key: FIREBASE_API_KEY
-        sync: false
-      - key: FIREBASE_AUTH_DOMAIN
-        sync: false
-      - key: FIREBASE_PROJECT_ID
-        sync: false
-      - key: FIREBASE_STORAGE_BUCKET
-        sync: false
-      - key: FIREBASE_MESSAGING_SENDER_ID
-        sync: false
-      - key: FIREBASE_APP_ID
-        sync: false
-      - key: MONGODB_URI
-        sync: false
-      - key: NEW_ORDER_MONGODB_URI
-        sync: false
-      - key: SMTP_HOST
-        sync: false
-      - key: SMTP_PORT
-        sync: false
-      - key: SMTP_USER
-        sync: false
-      - key: SMTP_PASS
-        sync: false
-      - key: SMTP_FROM
-        sync: false
-      - key: ALERT_EMAIL_TO
-        sync: false
-      - key: LIVE_ALERT_HOURS
-        sync: false
+    - type: web
+      name: shopee-creator-stats
+      env: node
+      buildCommand: npm install
+      startCommand: node server.js
+      envVars:
+          - key: FIREBASE_API_KEY
+            sync: false
+          - key: FIREBASE_AUTH_DOMAIN
+            sync: false
+          - key: FIREBASE_PROJECT_ID
+            sync: false
+          - key: FIREBASE_STORAGE_BUCKET
+            sync: false
+          - key: FIREBASE_MESSAGING_SENDER_ID
+            sync: false
+          - key: FIREBASE_APP_ID
+            sync: false
+          - key: MONGODB_URI
+            sync: false
+          - key: NEW_ORDER_MONGODB_URI
+            sync: false
+          - key: SMTP_HOST
+            sync: false
+          - key: SMTP_PORT
+            sync: false
+          - key: SMTP_USER
+            sync: false
+          - key: SMTP_PASS
+            sync: false
+          - key: SMTP_FROM
+            sync: false
+          - key: ALERT_EMAIL_TO
+            sync: false
+          - key: LIVE_ALERT_HOURS
+            sync: false
+          - key: GEMINI_API_KEY
+            sync: false

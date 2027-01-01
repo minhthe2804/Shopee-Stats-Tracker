@@ -16,22 +16,28 @@ function makeCookieSchema(collectionName) {
     return new mongoose.Schema(
         {
             // Tên tài khoản Shopee — khoá duy nhất, tương đương doc id cũ bên Firestore.
-            account:   { type: String, required: true, unique: true, index: true, trim: true },
-            cookie:    { type: String, required: true },
+            account: {
+                type: String,
+                required: true,
+                unique: true,
+                index: true,
+                trim: true,
+            },
+            cookie: { type: String, required: true },
             // Giữ kiểu String (ISO string) giống field cũ của Firestore để không phải
             // đổi gì ở phần frontend (vẫn new Date(c.updatedAt) được bình thường).
             updatedAt: { type: String, required: true },
         },
-        { collection: collectionName, versionKey: false }
+        { collection: collectionName, versionKey: false },
     );
 }
 
 export const NotificationCookie = mongoose.model(
     "NotificationCookie",
-    makeCookieSchema("notificationCookies")
+    makeCookieSchema("notificationCookies"),
 );
 
 export const ViolationCookie = mongoose.model(
     "ViolationCookie",
-    makeCookieSchema("violationCheckCookies")
+    makeCookieSchema("violationCheckCookies"),
 );

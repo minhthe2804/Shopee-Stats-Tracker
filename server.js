@@ -3,13 +3,33 @@ import express from "express";
 import axios from "axios";
 import https from "https";
 import cron from "node-cron";
-import nodemailer from "nodemailer";
 import { initializeApp } from "firebase/app";
-import { getFirestore, collection, getDocs, getDocsFromServer, query, doc, setDoc, deleteDoc, where } from "firebase/firestore";
+import {
+    getFirestore,
+    collection,
+    getDocs,
+    getDocsFromServer,
+    query,
+    doc,
+    setDoc,
+    deleteDoc,
+    where,
+} from "firebase/firestore";
 import { fileURLToPath } from "url";
 import path from "path";
 import fs from "fs";
-import { syncCommissionToSheet, syncCommissionToPhuTrachSheet, formatDayLabel, readPhuTrachHistory, readOwnersFromSheet, getMissingCommissionAccounts, fillMissingCommissionValues, syncCommissionVideoToSheet, getMissingCommissionVideoAccounts, fillMissingCommissionVideoValues } from "./sheetSync.js";
+import {
+    syncCommissionToSheet,
+    syncCommissionToPhuTrachSheet,
+    formatDayLabel,
+    readPhuTrachHistory,
+    readOwnersFromSheet,
+    getMissingCommissionAccounts,
+    fillMissingCommissionValues,
+    syncCommissionVideoToSheet,
+    getMissingCommissionVideoAccounts,
+    fillMissingCommissionVideoValues,
+} from "./sheetSync.js";
 import { connectLiveCartDb, isLiveCartDbConnected } from "./liveCartModel.js";
 import { NotificationCookie, ViolationCookie } from "./cookieModels.js";
 
@@ -23,132 +43,19 @@ app.use(express.json());
 
 await connectLiveCartDb();
 
-// ── Cảnh báo email khi phiên live sắp chạm 24h ───────────────────────────────
-// Cần set các biến môi trường SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS,
-// ALERT_EMAIL_TO. Thiếu biến nào thì tính năng tự vô hiệu (chỉ log cảnh báo
-// 1 lần lúc khởi động), không làm sập server — giống cách xử lý MONGODB_URI.
-const LIVE_ALERT_HOURS = Number(process.env.LIVE_ALERT_HOURS || 23); // ngưỡng báo (giờ)
-const LIVE_ALERT_TO    = (process.env.ALERT_EMAIL_TO || "").split(",").map(s => s.trim()).filter(Boolean);
-
-let mailTransporter = null;
-if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS && LIVE_ALERT_TO.length) {
-    mailTransporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port: Number(process.env.SMTP_PORT || 587),
-        secure: process.env.SMTP_SECURE === "1", // true nếu dùng port 465
-        auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-    });
-    console.log(`✅ Cảnh báo live ${LIVE_ALERT_HOURS}h: đã cấu hình, gửi tới ${LIVE_ALERT_TO.join(", ")}`);
+// ── Trợ lý AI (chatbot hỗ trợ người dùng mới) ───────────────────────────────
+// Cần set GEMINI_API_KEY (lấy free tại https://aistudio.google.com/apikey).
+// Thiếu biến này thì route /api/assistant trả lỗi 503, không ảnh hưởng các
+// tính năng khác của server — giống cách xử lý MONGODB_URI/SMTP_*.
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || "";
+const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+if (GEMINI_API_KEY) {
+    console.log("✅ Trợ lý AI: đã cấu hình Gemini API");
 } else {
-    console.warn("⚠️  Thiếu SMTP_HOST/SMTP_USER/SMTP_PASS/ALERT_EMAIL_TO — tính năng cảnh báo live sắp 24h sẽ không hoạt động");
+    console.warn(
+        "⚠️  Thiếu GEMINI_API_KEY — tính năng trợ lý AI (chatbot) sẽ không hoạt động",
+    );
 }
-
-// key = `${accountKey}__${sessionId}` của các phiên ĐÃ gửi cảnh báo quá giờ —
-// chặn gửi trùng nhiều lần cho cùng 1 phiên. Chỉ ở trong RAM (mất khi restart
-// server), chấp nhận được vì trong trường hợp hiếm đó chỉ gửi lại tối đa 1 lần.
-const liveAlertSent = new Set();
-
-// alertKey -> {account, owner, title, startMs} của các phiên ĐANG live ở lần
-// quét TRƯỚC — dùng để so sánh với lần quét hiện tại, phát hiện phiên nào vừa
-// kết thúc (biến mất khỏi danh sách live) để báo "vừa xuống live". Cũng chỉ ở
-// RAM — sau khi restart server, lần quét đầu tiên sẽ không báo "vừa xuống live"
-// cho phiên nào (vì chưa có dữ liệu lần trước để so sánh), chỉ từ lần quét thứ 2 trở đi.
-let previousLiveMap = new Map();
-
-function fmtHM(ms) {
-    const h = Math.floor(ms / 3_600_000), m = Math.floor((ms % 3_600_000) / 60_000);
-    return `${h} giờ ${m} phút`;
-}
-
-async function checkLiveAlerts() {
-    if (!mailTransporter) return;
-
-    const accounts = await getAccountsFromFirestore();
-    const settled  = await runPool(accounts, fetchAccount, CONCURRENCY, statsBackoff);
-    const now      = Date.now();
-    const thresholdMs = LIVE_ALERT_HOURS * 3_600_000;
-
-    const currentLiveMap = new Map(); // alertKey -> info, các phiên ĐANG live ở lần quét này
-    const toAlert = []; // phiên vượt ngưỡng LIVE_ALERT_HOURS
-
-    for (const r of settled) {
-        if (!r || r.error) continue;
-        const owner = getOwner(r.key);
-        if (!owner) continue; // chưa có người phụ trách -> không báo
-        for (const s of r.sessions || []) {
-            if (s.status !== 1 || !s.startTime) continue; // chỉ xét phiên ĐANG live
-            const alertKey = `${r.key}__${s.sessionId || s.id || s.startTime}`;
-            const startMs = s.startTime < 1e12 ? s.startTime * 1000 : s.startTime;
-            const info = { account: r.key, owner, title: s.title || "Phiên live", startMs };
-            currentLiveMap.set(alertKey, info);
-
-            const elapsedMs = now - startMs;
-            if (elapsedMs >= thresholdMs && !liveAlertSent.has(alertKey)) {
-                toAlert.push({ ...info, elapsedMs });
-                liveAlertSent.add(alertKey);
-            }
-        }
-    }
-
-    // Dọn các key không còn đang live nữa (phiên đã kết thúc) để nếu tài khoản
-    // đó mở phiên MỚI sau này và lại chạm ngưỡng thì vẫn được báo lại.
-    for (const key of liveAlertSent) {
-        if (!currentLiveMap.has(key)) liveAlertSent.delete(key);
-    }
-
-    // Phiên nào có ở lần quét TRƯỚC nhưng không còn ở lần quét này -> vừa kết
-    // thúc live (rớt live/chủ động tắt live) giữa 2 lần quét (tối đa 10 phút trễ).
-    const justEnded = [];
-    for (const [key, info] of previousLiveMap) {
-        if (!currentLiveMap.has(key)) {
-            justEnded.push({ ...info, elapsedMs: now - info.startMs });
-        }
-    }
-    previousLiveMap = currentLiveMap;
-
-    if (!toAlert.length && !justEnded.length) return;
-
-    const sections = [];
-    if (toAlert.length) {
-        const rows = toAlert
-            .map(a => `• ${a.account}${a.owner ? ` (${a.owner})` : ""} — "${a.title}" — đã live ${fmtHM(a.elapsedMs)}`)
-            .join("\n");
-        sections.push(`⚠️ ${toAlert.length} tài khoản live liên tục quá ${LIVE_ALERT_HOURS} giờ:\n\n${rows}`);
-    }
-    if (justEnded.length) {
-        const rows = justEnded
-            .map(a => `• ${a.account}${a.owner ? ` (${a.owner})` : ""} — "${a.title}" — vừa xuống live, đã live được ${fmtHM(a.elapsedMs)}`)
-            .join("\n");
-        sections.push(`🔴 ${justEnded.length} tài khoản vừa xuống live:\n\n${rows}`);
-    }
-
-    const subjectParts = [];
-    if (toAlert.length) subjectParts.push(`${toAlert.length} quá ${LIVE_ALERT_HOURS}h`);
-    if (justEnded.length) subjectParts.push(`${justEnded.length} vừa xuống live`);
-
-    try {
-        await mailTransporter.sendMail({
-            from: process.env.SMTP_FROM || process.env.SMTP_USER,
-            to: LIVE_ALERT_TO.join(","),
-            subject: `⚠️ Cảnh báo live: ${subjectParts.join(", ")}`,
-            text: sections.join("\n\n──────────\n\n"),
-        });
-        console.log(`📧 Đã gửi mail: ${toAlert.length} quá giờ (${toAlert.map(a=>a.account).join(", ")}), ${justEnded.length} vừa xuống live (${justEnded.map(a=>a.account).join(", ")})`);
-    } catch (err) {
-        console.error("❌ Lỗi gửi mail cảnh báo live:", err.message);
-    }
-}
-
-// Quét mỗi 10 phút. Có thể đổi qua biến môi trường LIVE_ALERT_CRON (cú pháp cron).
-cron.schedule(process.env.LIVE_ALERT_CRON || "*/10 * * * *", () => {
-    checkLiveAlerts().catch(err => console.error("❌ Lỗi kiểm tra cảnh báo live:", err.message));
-}, { timezone: "Asia/Ho_Chi_Minh" });
-
-// Kích hoạt thủ công để test ngay — không cần chờ chu kỳ cron.
-app.get("/api/live-alerts/test", async (req, res) => {
-    try { await checkLiveAlerts(); res.json({ success: true }); }
-    catch (err) { res.status(500).json({ success: false, error: err.message }); }
-});
 
 // ── Người phụ trách (owner) theo từng tài khoản ──────────────────────────────
 // Nguồn THẬT là tab "PHỤ TRÁCH" trên Google Sheet (cột PHỤ TRÁCH + ACCOUNT) —
@@ -157,19 +64,29 @@ app.get("/api/live-alerts/test", async (req, res) => {
 // owners.json nữa. owners.json chỉ còn dùng làm dữ liệu tạm lúc mới khởi động
 // server (trước khi lần đọc sheet đầu tiên hoàn tất) hoặc khi sheet lỗi.
 let OWNERS = {};
-let CARTS  = {}; // { account: "100" | "500" | ... } — cột GIỎ trên tab PHỤ TRÁCH
-let ZALOS  = {}; // { account: "Hợp Tác Live_..." } — cột NHÓM ZALO trên tab PHỤ TRÁCH
+let CARTS = {}; // { account: "100" | "500" | ... } — cột GIỎ trên tab PHỤ TRÁCH
+let ZALOS = {}; // { account: "Hợp Tác Live_..." } — cột NHÓM ZALO trên tab PHỤ TRÁCH
 let ownersSource = "file"; // "file" (owners.json, tạm) | "sheet" (đã đồng bộ từ Google Sheet)
 let ownersLastSync = null;
 try {
-    OWNERS = JSON.parse(fs.readFileSync(path.join(__dirname, "owners.json"), "utf-8"));
-    console.log(`✅ Đã tải ${Object.keys(OWNERS).length} mapping người phụ trách (owners.json, tạm — sẽ được thay bằng dữ liệu từ Sheet)`);
+    OWNERS = JSON.parse(
+        fs.readFileSync(path.join(__dirname, "owners.json"), "utf-8"),
+    );
+    console.log(
+        `✅ Đã tải ${Object.keys(OWNERS).length} mapping người phụ trách (owners.json, tạm — sẽ được thay bằng dữ liệu từ Sheet)`,
+    );
 } catch {
-    console.warn("⚠️  Không tìm thấy owners.json — bỏ qua, chờ đồng bộ từ Sheet");
+    console.warn(
+        "⚠️  Không tìm thấy owners.json — bỏ qua, chờ đồng bộ từ Sheet",
+    );
 }
 // Khớp owner không phân biệt hoa/thường và bỏ khoảng trắng thừa (sheet & Firestore hay lệch kiểu này)
-const normKey = (k) => String(k || "").trim().toLowerCase();
-let _normFor = null, _normMap = {};
+const normKey = (k) =>
+    String(k || "")
+        .trim()
+        .toLowerCase();
+let _normFor = null,
+    _normMap = {};
 function ownersNormMap() {
     if (_normFor !== OWNERS) {
         _normMap = {};
@@ -189,19 +106,31 @@ const getOwner = (key) => OWNERS[key] || ownersNormMap()[normKey(key)] || null;
 // khỏi mọi chỗ dùng accounts (kể cả export Excel) vì vòng lặp luôn bắt đầu từ
 // accounts trong Firestore, không bao giờ đối chiếu ngược lại Sheet.
 function getSheetAccountsMissingFromFirestore(firestoreAccounts) {
-    const fsNorm = new Set(firestoreAccounts.map((a) => normKey(a.key)).filter(Boolean));
+    const fsNorm = new Set(
+        firestoreAccounts.map((a) => normKey(a.key)).filter(Boolean),
+    );
     return Object.keys(OWNERS).filter((k) => !fsNorm.has(normKey(k)));
 }
-let _cartNormFor = null, _cartNorm = {};
+let _cartNormFor = null,
+    _cartNorm = {};
 const getCart = (key) => {
     if (CARTS[key] != null) return CARTS[key];
-    if (_cartNormFor !== CARTS) { _cartNorm = {}; for (const [k, c] of Object.entries(CARTS)) _cartNorm[normKey(k)] = c; _cartNormFor = CARTS; }
+    if (_cartNormFor !== CARTS) {
+        _cartNorm = {};
+        for (const [k, c] of Object.entries(CARTS)) _cartNorm[normKey(k)] = c;
+        _cartNormFor = CARTS;
+    }
     return _cartNorm[normKey(key)] ?? null;
 };
-let _zaloNormFor = null, _zaloNorm = {};
+let _zaloNormFor = null,
+    _zaloNorm = {};
 const getZalo = (key) => {
     if (ZALOS[key] != null) return ZALOS[key];
-    if (_zaloNormFor !== ZALOS) { _zaloNorm = {}; for (const [k, z] of Object.entries(ZALOS)) _zaloNorm[normKey(k)] = z; _zaloNormFor = ZALOS; }
+    if (_zaloNormFor !== ZALOS) {
+        _zaloNorm = {};
+        for (const [k, z] of Object.entries(ZALOS)) _zaloNorm[normKey(k)] = z;
+        _zaloNormFor = ZALOS;
+    }
     return _zaloNorm[normKey(key)] ?? null;
 };
 
@@ -210,17 +139,36 @@ const getZalo = (key) => {
 // thì GIỮ NGUYÊN mapping cũ đang có (không xoá dữ liệu tốt vì 1 lần lỗi).
 async function refreshOwnersFromSheet() {
     try {
-        const { map, carts, zalos, count, skipped, cartColFound, zaloColFound } = await readOwnersFromSheet();
+        const {
+            map,
+            carts,
+            zalos,
+            count,
+            skipped,
+            cartColFound,
+            zaloColFound,
+        } = await readOwnersFromSheet();
         OWNERS = map;
-        CARTS  = carts || {};
-        ZALOS  = zalos || {};
-        if (!cartColFound) console.warn("⚠️  [Owners] Không thấy cột \"GIỎ\" trong tab PHỤ TRÁCH — bỏ qua bộ lọc giỏ");
-        if (!zaloColFound) console.warn("⚠️  [Owners] Không thấy cột \"NHÓM ZALO\" trong tab PHỤ TRÁCH — bỏ qua nhóm Zalo");
+        CARTS = carts || {};
+        ZALOS = zalos || {};
+        if (!cartColFound)
+            console.warn(
+                '⚠️  [Owners] Không thấy cột "GIỎ" trong tab PHỤ TRÁCH — bỏ qua bộ lọc giỏ',
+            );
+        if (!zaloColFound)
+            console.warn(
+                '⚠️  [Owners] Không thấy cột "NHÓM ZALO" trong tab PHỤ TRÁCH — bỏ qua nhóm Zalo',
+            );
         ownersSource = "sheet";
         ownersLastSync = new Date();
-        console.log(`✅ [Owners] Đồng bộ ${count} mapping từ tab PHỤ TRÁCH (bỏ qua ${skipped} dòng placeholder: Hợp Tác Live.../ACC MỚI)`);
+        console.log(
+            `✅ [Owners] Đồng bộ ${count} mapping từ tab PHỤ TRÁCH (bỏ qua ${skipped} dòng placeholder: Hợp Tác Live.../ACC MỚI)`,
+        );
     } catch (err) {
-        console.warn(`⚠️  [Owners] Lỗi đồng bộ từ Sheet, giữ nguyên mapping hiện có (${Object.keys(OWNERS).length} tài khoản):`, err.message);
+        console.warn(
+            `⚠️  [Owners] Lỗi đồng bộ từ Sheet, giữ nguyên mapping hiện có (${Object.keys(OWNERS).length} tài khoản):`,
+            err.message,
+        );
     }
 }
 // Đọc ngay lúc khởi động (không chặn server nếu sheet chậm/lỗi — request đầu
@@ -228,13 +176,23 @@ async function refreshOwnersFromSheet() {
 refreshOwnersFromSheet();
 // Rồi tự làm mới mỗi 10 phút — sheet đổi thì tối đa 10 phút sau server khớp theo,
 // không cần deploy lại hay sửa file.
-setInterval(() => { refreshOwnersFromSheet(); }, 10 * 60 * 1000);
+setInterval(
+    () => {
+        refreshOwnersFromSheet();
+    },
+    10 * 60 * 1000,
+);
 
 // Kích hoạt thủ công để test ngay, không cần chờ chu kỳ 10 phút.
 app.post("/api/sync-owners", async (req, res) => {
     try {
         await refreshOwnersFromSheet();
-        res.json({ success: true, source: ownersSource, count: Object.keys(OWNERS).length, lastSync: ownersLastSync });
+        res.json({
+            success: true,
+            source: ownersSource,
+            count: Object.keys(OWNERS).length,
+            lastSync: ownersLastSync,
+        });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
     }
@@ -244,14 +202,21 @@ app.post("/api/sync-owners", async (req, res) => {
 app.get("/api/owners-debug", async (req, res) => {
     try {
         const accounts = await getAccountsFromFirestore();
-        const fsKeys = accounts.map(a => a.key).filter(Boolean);
-        const noOwner = fsKeys.filter(k => !getOwner(k));
-        const sheetNotInFirestore = getSheetAccountsMissingFromFirestore(accounts);
+        const fsKeys = accounts.map((a) => a.key).filter(Boolean);
+        const noOwner = fsKeys.filter((k) => !getOwner(k));
+        const sheetNotInFirestore =
+            getSheetAccountsMissingFromFirestore(accounts);
         const dup = {};
-        for (const k of Object.keys(OWNERS)) { const n = normKey(k); (dup[n] = dup[n] || []).push(k); }
-        const duplicates = Object.values(dup).filter(v => v.length > 1);
+        for (const k of Object.keys(OWNERS)) {
+            const n = normKey(k);
+            (dup[n] = dup[n] || []).push(k);
+        }
+        const duplicates = Object.values(dup).filter((v) => v.length > 1);
         const byOwner = {};
-        for (const k of fsKeys) { const o = getOwner(k) || "(chưa gán)"; byOwner[o] = (byOwner[o] || 0) + 1; }
+        for (const k of fsKeys) {
+            const o = getOwner(k) || "(chưa gán)";
+            byOwner[o] = (byOwner[o] || 0) + 1;
+        }
 
         // Nhóm các tài khoản ĐÃ gán người phụ trách trên Sheet nhưng CHƯA từng
         // add cookie (không có document nào trong Firestore collection "cookies")
@@ -263,11 +228,14 @@ app.get("/api/owners-debug", async (req, res) => {
         const sheetNotInFirestoreByOwner = {};
         for (const acc of sheetNotInFirestore) {
             const o = getOwner(acc) || "__none__";
-            (sheetNotInFirestoreByOwner[o] = sheetNotInFirestoreByOwner[o] || []).push(acc);
+            (sheetNotInFirestoreByOwner[o] =
+                sheetNotInFirestoreByOwner[o] || []).push(acc);
         }
 
         res.json({
-            success: true, ownersSource, ownersLastSync,
+            success: true,
+            ownersSource,
+            ownersLastSync,
             ownersMappingCount: Object.keys(OWNERS).length,
             firestoreAccounts: fsKeys.length,
             firestoreByOwner: byOwner,
@@ -291,8 +259,12 @@ app.get("/api/owners-debug", async (req, res) => {
 // Video lên sheet (việc đó tự đọc account trực tiếp từ tab VIDEO lúc đồng bộ).
 let OWNERS_VIDEO = {};
 try {
-    OWNERS_VIDEO = JSON.parse(fs.readFileSync(path.join(__dirname, "owners_video.json"), "utf-8"));
-    console.log(`✅ Đã tải ${Object.keys(OWNERS_VIDEO).length} mapping người phụ trách Shopee Video`);
+    OWNERS_VIDEO = JSON.parse(
+        fs.readFileSync(path.join(__dirname, "owners_video.json"), "utf-8"),
+    );
+    console.log(
+        `✅ Đã tải ${Object.keys(OWNERS_VIDEO).length} mapping người phụ trách Shopee Video`,
+    );
 } catch {
     console.warn("⚠️  Không tìm thấy owners_video.json — bỏ qua");
 }
@@ -302,12 +274,12 @@ const getOwnerVideo = (key) => OWNERS_VIDEO[key] || null;
 let firebaseConfig;
 if (process.env.FIREBASE_API_KEY) {
     firebaseConfig = {
-        apiKey:            process.env.FIREBASE_API_KEY,
-        authDomain:        process.env.FIREBASE_AUTH_DOMAIN,
-        projectId:         process.env.FIREBASE_PROJECT_ID,
-        storageBucket:     process.env.FIREBASE_STORAGE_BUCKET,
+        apiKey: process.env.FIREBASE_API_KEY,
+        authDomain: process.env.FIREBASE_AUTH_DOMAIN,
+        projectId: process.env.FIREBASE_PROJECT_ID,
+        storageBucket: process.env.FIREBASE_STORAGE_BUCKET,
         messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID,
-        appId:             process.env.FIREBASE_APP_ID,
+        appId: process.env.FIREBASE_APP_ID,
     };
 } else {
     const mod = await import("./firebase-config.js");
@@ -318,12 +290,12 @@ const firebaseApp = initializeApp(firebaseConfig);
 const db = getFirestore(firebaseApp);
 
 // ── Cache ────────────────────────────────────────────────────────────────────
-const statsCache     = { data: null, at: 0 };
-const commCache      = {};          // key: "YYYY-MM-DD" → { data, at }
-const CACHE_TTL      = 30_000;
-const COMM_CACHE_TTL = 60_000;     // hoa hồng cache 60s
+const statsCache = { data: null, at: 0 };
+const commCache = {}; // key: "YYYY-MM-DD" → { data, at }
+const CACHE_TTL = 30_000;
+const COMM_CACHE_TTL = 60_000; // hoa hồng cache 60s
 
-const sessionProductsCache      = {}; // key: "accountKey::sessionId" → { data, total, at }
+const sessionProductsCache = {}; // key: "accountKey::sessionId" → { data, total, at }
 const SESSION_PRODUCTS_CACHE_TTL = 30_000;
 
 // Cache cho tab Gậy Vi Phạm — API bên thứ ba, cache 60s để tránh gọi liên tục
@@ -350,7 +322,8 @@ async function getAccountsFromFirestore() {
 function getSpcStCookie(account) {
     if (!account.value?.length) return null;
     const cookie = account.value.find(
-        (c) => c.name === "SPC_ST" && c.domain && c.domain.includes("shopee.vn")
+        (c) =>
+            c.name === "SPC_ST" && c.domain && c.domain.includes("shopee.vn"),
     );
     return cookie ? cookie.value : null;
 }
@@ -379,13 +352,24 @@ function extractSpcStFromPasted(cookieStr) {
 app.post("/api/cookie", async (req, res) => {
     try {
         const { account, cookie } = req.body || {};
-        if (!account || !String(account).trim()) return res.status(400).json({ success: false, error: "Thiếu account" });
-        if (!cookie || !String(cookie).trim()) return res.status(400).json({ success: false, error: "Thiếu cookie" });
+        if (!account || !String(account).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
+        if (!cookie || !String(cookie).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu cookie" });
 
         const key = String(account).trim();
         const spcSt = extractSpcStFromPasted(cookie);
         if (!spcSt) {
-            return res.status(400).json({ success: false, error: "Không tìm thấy SPC_ST trong nội dung đã dán — dán nguyên dòng cookie đầy đủ (hoặc chỉ giá trị SPC_ST)" });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Không tìm thấy SPC_ST trong nội dung đã dán — dán nguyên dòng cookie đầy đủ (hoặc chỉ giá trị SPC_ST)",
+                });
         }
 
         await setDoc(
@@ -396,19 +380,28 @@ app.post("/api/cookie", async (req, res) => {
                 value: [{ name: "SPC_ST", domain: "shopee.vn", value: spcSt }],
                 updatedAt: new Date().toISOString(),
             },
-            { merge: true }
+            { merge: true },
         );
 
         // Lưu xong kiểm tra thử NGAY (gọi API Shopee bằng SPC_ST vừa lưu) để
         // biết liền cookie có dùng được không — giống cách notification-cookie/
         // violation-cookie báo kết quả ngay sau khi lưu, không cần đợi vòng
         // quét /api/stats tiếp theo.
-        const check = await fetchAccount({ key, deactive: false, value: [{ name: "SPC_ST", domain: "shopee.vn", value: spcSt }] });
+        const check = await fetchAccount({
+            key,
+            deactive: false,
+            value: [{ name: "SPC_ST", domain: "shopee.vn", value: spcSt }],
+        });
         res.json({
             success: true,
             account: key,
             owner: getOwner(key),
-            check: check ? { error: check.error, sessionsFound: check.sessions?.length || 0 } : null,
+            check: check
+                ? {
+                      error: check.error,
+                      sessionsFound: check.sessions?.length || 0,
+                  }
+                : null,
         });
     } catch (err) {
         console.error(err);
@@ -443,7 +436,10 @@ app.get("/api/cookie", async (req, res) => {
 app.delete("/api/cookie/:account", async (req, res) => {
     try {
         const key = String(req.params.account || "").trim();
-        if (!key) return res.status(400).json({ success: false, error: "Thiếu account" });
+        if (!key)
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
         await deleteDoc(doc(db, "cookies", key));
         res.json({ success: true, account: key });
     } catch (err) {
@@ -461,9 +457,18 @@ app.post("/api/cookie/bulk-delete", async (req, res) => {
     try {
         const { accounts } = req.body || {};
         if (!Array.isArray(accounts) || accounts.length === 0) {
-            return res.status(400).json({ success: false, error: "Thiếu danh sách account cần xoá" });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu danh sách account cần xoá",
+                });
         }
-        const keys = [...new Set(accounts.map((a) => String(a || "").trim()).filter(Boolean))];
+        const keys = [
+            ...new Set(
+                accounts.map((a) => String(a || "").trim()).filter(Boolean),
+            ),
+        ];
 
         const deleted = [];
         const failed = [];
@@ -483,23 +488,33 @@ app.post("/api/cookie/bulk-delete", async (req, res) => {
     }
 });
 
-const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
+const UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // ── Cấu hình concurrency / jitter / backoff ─────────────────────────────────
-const CONCURRENCY   = Number(process.env.SHOPEE_CONCURRENCY || 20);   // số request đồng thời tối đa
+const CONCURRENCY = Number(process.env.SHOPEE_CONCURRENCY || 20); // số request đồng thời tối đa
 const JITTER_MIN_MS = Number(process.env.JITTER_MIN_MS || 150);
 const JITTER_MAX_MS = Number(process.env.JITTER_MAX_MS || 450);
-const jitter = () => JITTER_MIN_MS + Math.random() * (JITTER_MAX_MS - JITTER_MIN_MS);
+const jitter = () =>
+    JITTER_MIN_MS + Math.random() * (JITTER_MAX_MS - JITTER_MIN_MS);
 
 // Tái sử dụng kết nối TCP/TLS thay vì mở mới liên tục
-const keepAliveAgent = new https.Agent({ keepAlive: true, maxSockets: CONCURRENCY, maxFreeSockets: CONCURRENCY });
+const keepAliveAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: CONCURRENCY,
+    maxFreeSockets: CONCURRENCY,
+});
 axios.defaults.httpsAgent = keepAliveAgent;
 
 // Backoff thích ứng: theo dõi tỉ lệ lỗi gần đây, tự chậm lại nếu nghi ngờ bị chặn
 class AdaptiveBackoff {
-    constructor() { this.recentErrors = 0; this.recentTotal = 0; this.extraDelay = 0; }
+    constructor() {
+        this.recentErrors = 0;
+        this.recentTotal = 0;
+        this.extraDelay = 0;
+    }
     record(isError) {
         this.recentTotal++;
         if (isError) this.recentErrors++;
@@ -508,17 +523,22 @@ class AdaptiveBackoff {
             const errorRate = this.recentErrors / this.recentTotal;
             if (errorRate > 0.3) {
                 this.extraDelay = Math.min(this.extraDelay + 500, 5000); // tăng dần, tối đa +5s
-                console.warn(`⚠️  Tỉ lệ lỗi cao (${(errorRate * 100).toFixed(0)}%) — tăng delay thêm ${this.extraDelay}ms`);
+                console.warn(
+                    `⚠️  Tỉ lệ lỗi cao (${(errorRate * 100).toFixed(0)}%) — tăng delay thêm ${this.extraDelay}ms`,
+                );
             } else if (errorRate < 0.05 && this.extraDelay > 0) {
                 this.extraDelay = Math.max(this.extraDelay - 250, 0); // giảm dần khi ổn định lại
             }
-            this.recentErrors = 0; this.recentTotal = 0;
+            this.recentErrors = 0;
+            this.recentTotal = 0;
         }
     }
-    getDelay() { return jitter() + this.extraDelay; }
+    getDelay() {
+        return jitter() + this.extraDelay;
+    }
 }
 const statsBackoff = new AdaptiveBackoff();
-const commBackoff   = new AdaptiveBackoff();
+const commBackoff = new AdaptiveBackoff();
 
 // Chạy danh sách task với concurrency giới hạn (thay cho Promise.all không giới hạn
 // hoặc for-loop tuần tự quá chậm). backoff (tuỳ chọn) sẽ tự điều chỉnh delay giữa các lần dispatch.
@@ -541,7 +561,10 @@ async function runPool(items, worker, concurrency, backoff) {
         }
     }
 
-    const workers = Array.from({ length: Math.min(concurrency, items.length) }, runWorker);
+    const workers = Array.from(
+        { length: Math.min(concurrency, items.length) },
+        runWorker,
+    );
     await Promise.all(workers);
     return results;
 }
@@ -559,7 +582,7 @@ async function fetchCreatorSessions(spcSt, page = 1, pageSize = 50) {
                 "accept-language": "vi-VN,vi;q=0.9,en;q=0.8",
             },
             timeout: 10000,
-        }
+        },
     );
     return data;
 }
@@ -600,13 +623,29 @@ async function fetchCreatorSessions(spcSt, page = 1, pageSize = 50) {
 //    Shopee sẽ tăng rất nhiều lần, dễ bị nghi ngờ bot/chặn IP.
 //  - Có jitter nhỏ giữa các cửa sổ (dùng chung jitter() đã có) để đỡ gây dồn
 //    dập khi lùi nhiều cửa sổ liên tiếp cho 1 tài khoản.
-const EXTENDED_HISTORY_STEP_DAYS   = Number(process.env.EXTENDED_HISTORY_STEP_DAYS || 30);
-const EXTENDED_HISTORY_MAX_WINDOWS = Number(process.env.EXTENDED_HISTORY_MAX_WINDOWS || 12); // 12 × 30 ngày ≈ 1 năm
-const EXTENDED_HISTORY_CACHE_TTL   = Number(process.env.EXTENDED_HISTORY_CACHE_TTL_MS || 2 * 60 * 60 * 1000); // 2 giờ
+const EXTENDED_HISTORY_STEP_DAYS = Number(
+    process.env.EXTENDED_HISTORY_STEP_DAYS || 30,
+);
+const EXTENDED_HISTORY_MAX_WINDOWS = Number(
+    process.env.EXTENDED_HISTORY_MAX_WINDOWS || 12,
+); // 12 × 30 ngày ≈ 1 năm
+const EXTENDED_HISTORY_CACHE_TTL = Number(
+    process.env.EXTENDED_HISTORY_CACHE_TTL_MS || 2 * 60 * 60 * 1000,
+); // 2 giờ
 const extendedHistoryCache = {}; // key: account -> { sessions, at, checkedBackDays, reachedMax }
 
-async function fetchCreatorLiveListV2(spcSt, { page = 1, pageSize = 50, timeDim = "7d", endDate } = {}) {
-    const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize), name: "", orderBy: "", sort: "", timeDim });
+async function fetchCreatorLiveListV2(
+    spcSt,
+    { page = 1, pageSize = 50, timeDim = "7d", endDate } = {},
+) {
+    const params = new URLSearchParams({
+        page: String(page),
+        pageSize: String(pageSize),
+        name: "",
+        orderBy: "",
+        sort: "",
+        timeDim,
+    });
     if (endDate) params.set("endDate", endDate);
     const { data } = await axios.get(
         `https://creator.shopee.vn/supply/api/lm/sellercenter/liveList/v2?${params.toString()}`,
@@ -619,7 +658,7 @@ async function fetchCreatorLiveListV2(spcSt, { page = 1, pageSize = 50, timeDim 
                 "accept-language": "vi-VN,vi;q=0.9,en;q=0.8",
             },
             timeout: 10000,
-        }
+        },
     );
     return data;
 }
@@ -640,7 +679,12 @@ async function fetchAccountExtendedHistory(spcSt) {
         const endDate = fmtDateVN(cursor);
         let first;
         try {
-            first = await fetchCreatorLiveListV2(spcSt, { page: 1, pageSize: 50, timeDim, endDate });
+            first = await fetchCreatorLiveListV2(spcSt, {
+                page: 1,
+                pageSize: 50,
+                timeDim,
+                endDate,
+            });
         } catch {
             break; // lỗi mạng/timeout -> dừng, giữ lại những gì đã lấy được
         }
@@ -655,10 +699,25 @@ async function fetchAccountExtendedHistory(spcSt) {
             sessions = sessions.concat(list);
             const totalPage = first.data.totalPage || 1;
             if (totalPage > 1) {
-                const pages = Array.from({ length: totalPage - 1 }, (_, idx) => idx + 2);
-                const rest = await runPool(pages, (p) => fetchCreatorLiveListV2(spcSt, { page: p, pageSize: 50, timeDim, endDate }), Math.min(4, pages.length), null);
+                const pages = Array.from(
+                    { length: totalPage - 1 },
+                    (_, idx) => idx + 2,
+                );
+                const rest = await runPool(
+                    pages,
+                    (p) =>
+                        fetchCreatorLiveListV2(spcSt, {
+                            page: p,
+                            pageSize: 50,
+                            timeDim,
+                            endDate,
+                        }),
+                    Math.min(4, pages.length),
+                    null,
+                );
                 for (const r of rest) {
-                    if (r?.code === 0 && r.data?.list) sessions = sessions.concat(r.data.list);
+                    if (r?.code === 0 && r.data?.list)
+                        sessions = sessions.concat(r.data.list);
                 }
             }
         }
@@ -667,30 +726,45 @@ async function fetchAccountExtendedHistory(spcSt) {
     }
     // checkedBackDays: đã lùi chắc chắn tới đâu (để FE báo "không có phiên nào
     // trong N ngày gần đây" thay vì nhầm thành "chưa từng live").
-    return { sessions, checkedBackDays: windowsChecked * EXTENDED_HISTORY_STEP_DAYS, reachedMax: windowsChecked >= EXTENDED_HISTORY_MAX_WINDOWS };
+    return {
+        sessions,
+        checkedBackDays: windowsChecked * EXTENDED_HISTORY_STEP_DAYS,
+        reachedMax: windowsChecked >= EXTENDED_HISTORY_MAX_WINDOWS,
+    };
 }
 
 async function getExtendedHistoryCached(account, spcSt) {
     const cached = extendedHistoryCache[account];
-    if (cached && Date.now() - cached.at < EXTENDED_HISTORY_CACHE_TTL) return cached;
+    if (cached && Date.now() - cached.at < EXTENDED_HISTORY_CACHE_TTL)
+        return cached;
     try {
         const result = await fetchAccountExtendedHistory(spcSt); // { sessions, checkedBackDays, reachedMax }
         extendedHistoryCache[account] = { ...result, at: Date.now() };
         return extendedHistoryCache[account];
     } catch {
-        return cached || { sessions: [], checkedBackDays: 0, reachedMax: false }; // lỗi thì dùng tạm cache cũ (nếu có) thay vì mất hẳn dữ liệu
+        return (
+            cached || { sessions: [], checkedBackDays: 0, reachedMax: false }
+        ); // lỗi thì dùng tạm cache cũ (nếu có) thay vì mất hẳn dữ liệu
     }
 }
 
 async function fetchAccount(account) {
     if (account.deactive === true) return null;
     const spcSt = getSpcStCookie(account);
-    if (!spcSt) return { key: account.key, error: "Không tìm thấy cookie SPC_ST", sessions: [] };
+    if (!spcSt)
+        return {
+            key: account.key,
+            error: "Không tìm thấy cookie SPC_ST",
+            sessions: [],
+        };
 
     try {
         const first = await fetchCreatorSessions(spcSt, 1, 50);
         if (first.code !== 0) {
-            const msg = first.code === 30001 ? "Cookie hết hạn — cần cập nhật lại" : `Lỗi API (code ${first.code})`;
+            const msg =
+                first.code === 30001
+                    ? "Cookie hết hạn — cần cập nhật lại"
+                    : `Lỗi API (code ${first.code})`;
             return { key: account.key, error: msg, sessions: [] };
         }
 
@@ -698,10 +772,19 @@ async function fetchAccount(account) {
         const totalPage = first.data.totalPage || 1;
 
         if (totalPage > 1) {
-            const pages = Array.from({ length: totalPage - 1 }, (_, i) => i + 2);
-            const rest = await runPool(pages, (p) => fetchCreatorSessions(spcSt, p, 50), Math.min(4, pages.length), null);
+            const pages = Array.from(
+                { length: totalPage - 1 },
+                (_, i) => i + 2,
+            );
+            const rest = await runPool(
+                pages,
+                (p) => fetchCreatorSessions(spcSt, p, 50),
+                Math.min(4, pages.length),
+                null,
+            );
             for (const r of rest) {
-                if (r?.code === 0 && r.data?.list) sessions = [...sessions, ...r.data.list];
+                if (r?.code === 0 && r.data?.list)
+                    sessions = [...sessions, ...r.data.list];
             }
         }
 
@@ -712,9 +795,18 @@ async function fetchAccount(account) {
         // nút kiểm tra trên dashboard, qua route GET /api/account/:account/full-history
         // bên dưới (dùng lại fetchAccountExtendedHistory/getExtendedHistoryCached).
 
-        return { key: account.key, error: null, total: first.data.total, sessions };
+        return {
+            key: account.key,
+            error: null,
+            total: first.data.total,
+            sessions,
+        };
     } catch (err) {
-        return { key: account.key, error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối", sessions: [] };
+        return {
+            key: account.key,
+            error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối",
+            sessions: [],
+        };
     }
 }
 
@@ -729,21 +821,38 @@ async function fetchAccount(account) {
 app.get("/api/account/:account/full-history", async (req, res) => {
     try {
         const key = String(req.params.account || "").trim();
-        if (!key) return res.status(400).json({ success: false, error: "Thiếu account" });
+        if (!key)
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
 
         const accounts = await getAccountsFromFirestore();
         const account = accounts.find((a) => a.key === key);
-        if (!account) return res.status(404).json({ success: false, error: "Không tìm thấy tài khoản" });
+        if (!account)
+            return res
+                .status(404)
+                .json({ success: false, error: "Không tìm thấy tài khoản" });
 
         const spcSt = getSpcStCookie(account);
-        if (!spcSt) return res.status(400).json({ success: false, error: "Không tìm thấy cookie SPC_ST" });
+        if (!spcSt)
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Không tìm thấy cookie SPC_ST",
+                });
 
         if (req.query.refresh === "1") delete extendedHistoryCache[key];
 
         const base = await fetchAccount(account); // phiên gần đây, như hiển thị mặc định
-        if (base?.error) return res.status(400).json({ success: false, error: base.error });
+        if (base?.error)
+            return res.status(400).json({ success: false, error: base.error });
 
-        const { sessions: extended, checkedBackDays, reachedMax } = await getExtendedHistoryCached(key, spcSt);
+        const {
+            sessions: extended,
+            checkedBackDays,
+            reachedMax,
+        } = await getExtendedHistoryCached(key, spcSt);
         let sessions = base?.sessions || [];
         const seen = new Set(sessions.map((s) => s.sessionId));
         for (const s of extended) {
@@ -757,7 +866,15 @@ app.get("/api/account/:account/full-history", async (req, res) => {
         // "chưa từng live" (sessions rỗng vì tài khoản thật sự chưa từng live)
         // với "chưa live trong N ngày gần đây, có thể còn cũ hơn nữa nhưng đã
         // chạm giới hạn lùi tối đa" (reachedMax=true mà sessions vẫn rỗng).
-        res.json({ success: true, key, sessions, total: sessions.length, addedFromHistory: extended.length, checkedBackDays, reachedMax });
+        res.json({
+            success: true,
+            key,
+            sessions,
+            total: sessions.length,
+            addedFromHistory: extended.length,
+            checkedBackDays,
+            reachedMax,
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -765,10 +882,15 @@ app.get("/api/account/:account/full-history", async (req, res) => {
 });
 
 // Chi tiết sản phẩm đang bán trong 1 phiên live (dashboard realtime)
-async function fetchSessionProducts(spcSt, sessionId, page = 1, pageSize = 100) {
+async function fetchSessionProducts(
+    spcSt,
+    sessionId,
+    page = 1,
+    pageSize = 100,
+) {
     const { data } = await axios.get(
         `https://creator.shopee.vn/supply/api/lm/sellercenter/realtime/dashboard/productList` +
-        `?sessionId=${sessionId}&productName=&productListTimeRange=0&sort=desc&page=${page}&pageSize=${pageSize}`,
+            `?sessionId=${sessionId}&productName=&productListTimeRange=0&sort=desc&page=${page}&pageSize=${pageSize}`,
         {
             headers: {
                 cookie: `SPC_ST=${spcSt}`,
@@ -778,7 +900,7 @@ async function fetchSessionProducts(spcSt, sessionId, page = 1, pageSize = 100) 
                 "accept-language": "vi-VN,vi;q=0.9,en;q=0.8",
             },
             timeout: 10000,
-        }
+        },
     );
     return data;
 }
@@ -791,8 +913,11 @@ async function fetchSessionProducts(spcSt, sessionId, page = 1, pageSize = 100) 
 // trúc collection cũ. Dùng CHUNG kết nối Mongo với Live Cart nhưng KHÁC
 // collection (xem cookieModels.js) — vẫn nằm ngoài Firestore.
 function hexDecode(hex) {
-    try { return Buffer.from(hex, "hex").toString("utf-8"); }
-    catch { return ""; }
+    try {
+        return Buffer.from(hex, "hex").toString("utf-8");
+    } catch {
+        return "";
+    }
 }
 function extractCsrfToken(cookieStr) {
     const m = String(cookieStr || "").match(/(?:^|;\s*)csrftoken=([^;]+)/);
@@ -801,26 +926,45 @@ function extractCsrfToken(cookieStr) {
 
 async function getNotificationCookiesFromMongo() {
     const docs = await NotificationCookie.find({}).lean();
-    return docs.map((d) => ({ account: d.account, cookie: d.cookie, updatedAt: d.updatedAt }));
+    return docs.map((d) => ({
+        account: d.account,
+        cookie: d.cookie,
+        updatedAt: d.updatedAt,
+    }));
 }
 
 // Lưu/cập nhật cookie cho 1 tài khoản — dán tay từ DevTools (dòng "cookie:" trong
 // request header), upsert theo account.
 app.post("/api/notification-cookie", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const { account, cookie } = req.body || {};
-        if (!account || !String(account).trim()) return res.status(400).json({ success: false, error: "Thiếu account" });
-        if (!cookie || !String(cookie).trim()) return res.status(400).json({ success: false, error: "Thiếu cookie" });
+        if (!account || !String(account).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
+        if (!cookie || !String(cookie).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu cookie" });
 
         const key = String(account).trim();
         const trimmedCookie = String(cookie).trim();
         await NotificationCookie.findOneAndUpdate(
             { account: key },
-            { account: key, cookie: trimmedCookie, updatedAt: new Date().toISOString() },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
+            {
+                account: key,
+                cookie: trimmedCookie,
+                updatedAt: new Date().toISOString(),
+            },
+            { upsert: true, new: true, setDefaultsOnInsert: true },
         );
 
         // Lưu xong kiểm tra NGAY tài khoản vừa lưu/cập nhật (dù là cookie mới hay
@@ -845,13 +989,22 @@ app.post("/api/notification-cookie", async (req, res) => {
 // lộ lại session token qua network tab của trình duyệt khi xem dashboard).
 app.get("/api/notification-cookie", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const list = await getNotificationCookiesFromMongo();
         res.json({
             success: true,
-            accounts: list.map((d) => ({ account: d.account, owner: getOwner(d.account), updatedAt: d.updatedAt })),
+            accounts: list.map((d) => ({
+                account: d.account,
+                owner: getOwner(d.account),
+                updatedAt: d.updatedAt,
+            })),
         });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
@@ -863,13 +1016,24 @@ app.get("/api/notification-cookie", async (req, res) => {
 // gọi lại POST /api/notification-cookie với cùng account — tự ghi đè.
 app.delete("/api/notification-cookie/:account", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const key = String(req.params.account || "").trim();
-        if (!key) return res.status(400).json({ success: false, error: "Thiếu account" });
+        if (!key)
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
         const result = await NotificationCookie.deleteOne({ account: key });
-        if (result.deletedCount === 0) return res.status(404).json({ success: false, error: "Không tìm thấy tài khoản" });
+        if (result.deletedCount === 0)
+            return res
+                .status(404)
+                .json({ success: false, error: "Không tìm thấy tài khoản" });
         res.json({ success: true, account: key });
     } catch (err) {
         console.error(err);
@@ -880,7 +1044,12 @@ app.delete("/api/notification-cookie/:account", async (req, res) => {
 // LƯU Ý: request thật từ trình duyệt còn kèm af-ac-enc-dat / x-sap-sec / x-sap-ri
 // (token chống bot tự sinh bởi JS client) — nếu Shopee bắt đầu chặn (403/lỗi
 // lạ) khi THIẾU các header này thì gọi trực tiếp bằng axios sẽ không khả thi nữa.
-async function fetchAccountNotifications(key, cookie, actionCate = 6, limit = 10) {
+async function fetchAccountNotifications(
+    key,
+    cookie,
+    actionCate = 6,
+    limit = 10,
+) {
     const csrf = extractCsrfToken(cookie);
     if (!cookie) return { key, error: "Không có cookie", notis: [] };
 
@@ -899,9 +1068,14 @@ async function fetchAccountNotifications(key, cookie, actionCate = 6, limit = 10
                     ...(csrf ? { "x-csrftoken": csrf } : {}),
                 },
                 timeout: 10000,
-            }
+            },
         );
-        if (data?.error) return { key, error: `API lỗi: ${data.error_msg || data.error}`, notis: [] };
+        if (data?.error)
+            return {
+                key,
+                error: `API lỗi: ${data.error_msg || data.error}`,
+                notis: [],
+            };
 
         const notis = (data?.data?.actions || []).map((a) => ({
             title: hexDecode(a.title),
@@ -911,7 +1085,11 @@ async function fetchAccountNotifications(key, cookie, actionCate = 6, limit = 10
         }));
         return { key, error: null, notis };
     } catch (err) {
-        return { key, error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối", notis: [] };
+        return {
+            key,
+            error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối",
+            notis: [],
+        };
     }
 }
 
@@ -920,9 +1098,12 @@ async function fetchAccountNotifications(key, cookie, actionCate = 6, limit = 10
 //  Live nên Shopee đã hạn chế tính năng thêm sản phẩm từ mục "Đã Thích"
 //  trong giỏ hàng Live của bạn từ ngày 02/11/2026 đến hết ngày 05/11/2026.'
 const DATE_RE = /(\d{1,2})[/-](\d{1,2})[/-](\d{4})/; // dd/mm/yyyy hoặc dd-mm-yyyy
-const FROM_TO_RE = /từ ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})[\s\S]{0,40}?đến hết ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})/i;
+const FROM_TO_RE =
+    /từ ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})[\s\S]{0,40}?đến hết ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})/i;
 
-function toIso(d, m, y) { return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`; }
+function toIso(d, m, y) {
+    return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
 
 function findAuthLossNotice(notis) {
     for (const n of notis) {
@@ -930,19 +1111,32 @@ function findAuthLossNotice(notis) {
         const lower = text.toLowerCase();
         // Bắt buộc có cả "đã thích" lẫn "giỏ hàng live" + 1 trong các từ chỉ hành
         // động hạn chế — tránh match nhầm thông báo khác chỉ chứa 1 trong 2 từ.
-        const isMatch = lower.includes("đã thích") && lower.includes("giỏ hàng live") && (lower.includes("hạn chế") || lower.includes("vi phạm"));
+        const isMatch =
+            lower.includes("đã thích") &&
+            lower.includes("giỏ hàng live") &&
+            (lower.includes("hạn chế") || lower.includes("vi phạm"));
         if (!isMatch) continue;
 
-        let fromDate = null, expiryDate = null;
+        let fromDate = null,
+            expiryDate = null;
         const range = text.match(FROM_TO_RE);
         if (range) {
-            fromDate   = toIso(range[1], range[2], range[3]);
+            fromDate = toIso(range[1], range[2], range[3]);
             expiryDate = toIso(range[4], range[5], range[6]);
         } else {
-            const single = text.match(/đến hết ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})/i) || text.match(DATE_RE);
+            const single =
+                text.match(
+                    /đến hết ngày\s*(\d{1,2})[/-](\d{1,2})[/-](\d{4})/i,
+                ) || text.match(DATE_RE);
             if (single) expiryDate = toIso(single[1], single[2], single[3]);
         }
-        return { title: n.title, content: n.content, createtime: n.createtime, fromDate, expiryDate };
+        return {
+            title: n.title,
+            content: n.content,
+            createtime: n.createtime,
+            fromDate,
+            expiryDate,
+        };
     }
     return null;
 }
@@ -953,11 +1147,21 @@ function findAuthLossNotice(notis) {
 // báo gần nhất (action_cate=6).
 app.get("/api/auth-status", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const saved = await getNotificationCookiesFromMongo();
-        const settled = await runPool(saved, (d) => fetchAccountNotifications(d.account, d.cookie), CONCURRENCY, statsBackoff);
+        const settled = await runPool(
+            saved,
+            (d) => fetchAccountNotifications(d.account, d.cookie),
+            CONCURRENCY,
+            statsBackoff,
+        );
 
         const results = settled.filter(Boolean).map((r) => ({
             key: r.key,
@@ -976,7 +1180,11 @@ app.get("/api/auth-status", async (req, res) => {
             issueCount: withIssue.length,
             errorCount: withError.length,
             accounts: withIssue,
-            errors: withError.map((r) => ({ key: r.key, owner: r.owner, error: r.error })),
+            errors: withError.map((r) => ({
+                key: r.key,
+                owner: r.owner,
+                error: r.error,
+            })),
         });
     } catch (err) {
         console.error(err);
@@ -995,7 +1203,11 @@ app.get("/api/auth-status", async (req, res) => {
 // Cart và NotificationCookie nhưng mỗi loại 1 collection riêng biệt.
 async function getViolationCookiesFromMongo() {
     const docs = await ViolationCookie.find({}).lean();
-    return docs.map((d) => ({ account: d.account, cookie: d.cookie, updatedAt: d.updatedAt }));
+    return docs.map((d) => ({
+        account: d.account,
+        cookie: d.cookie,
+        updatedAt: d.updatedAt,
+    }));
 }
 
 // Lưu/cập nhật cookie kiểm tra gậy cho 1 tài khoản — dán tay từ DevTools
@@ -1003,19 +1215,34 @@ async function getViolationCookiesFromMongo() {
 // theo account.
 app.post("/api/violation-cookie", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const { account, cookie } = req.body || {};
-        if (!account || !String(account).trim()) return res.status(400).json({ success: false, error: "Thiếu account" });
-        if (!cookie || !String(cookie).trim()) return res.status(400).json({ success: false, error: "Thiếu cookie" });
+        if (!account || !String(account).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
+        if (!cookie || !String(cookie).trim())
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu cookie" });
 
         const key = String(account).trim();
         const trimmedCookie = String(cookie).trim();
         await ViolationCookie.findOneAndUpdate(
             { account: key },
-            { account: key, cookie: trimmedCookie, updatedAt: new Date().toISOString() },
-            { upsert: true, new: true, setDefaultsOnInsert: true }
+            {
+                account: key,
+                cookie: trimmedCookie,
+                updatedAt: new Date().toISOString(),
+            },
+            { upsert: true, new: true, setDefaultsOnInsert: true },
         );
 
         // Lưu xong kiểm tra gậy vi phạm NGAY cho tài khoản vừa lưu/cập nhật —
@@ -1041,13 +1268,22 @@ app.post("/api/violation-cookie", async (req, res) => {
 // Danh sách account đã lưu cookie kiểm tra gậy (không trả nguyên cookie về client).
 app.get("/api/violation-cookie", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const list = await getViolationCookiesFromMongo();
         res.json({
             success: true,
-            accounts: list.map((d) => ({ account: d.account, owner: getOwner(d.account), updatedAt: d.updatedAt })),
+            accounts: list.map((d) => ({
+                account: d.account,
+                owner: getOwner(d.account),
+                updatedAt: d.updatedAt,
+            })),
         });
     } catch (err) {
         res.status(500).json({ success: false, error: err.message });
@@ -1058,13 +1294,24 @@ app.get("/api/violation-cookie", async (req, res) => {
 // POST /api/violation-cookie với cùng account — tự ghi đè, không cần xoá trước.
 app.delete("/api/violation-cookie/:account", async (req, res) => {
     if (!isLiveCartDbConnected()) {
-        return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+            });
     }
     try {
         const key = String(req.params.account || "").trim();
-        if (!key) return res.status(400).json({ success: false, error: "Thiếu account" });
+        if (!key)
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu account" });
         const result = await ViolationCookie.deleteOne({ account: key });
-        if (result.deletedCount === 0) return res.status(404).json({ success: false, error: "Không tìm thấy tài khoản" });
+        if (result.deletedCount === 0)
+            return res
+                .status(404)
+                .json({ success: false, error: "Không tìm thấy tài khoản" });
         res.json({ success: true, account: key });
     } catch (err) {
         console.error(err);
@@ -1087,11 +1334,13 @@ async function fetchViolationCheck(cookie) {
                     ...(csrf ? { "x-csrftoken": csrf } : {}),
                 },
                 timeout: 15000,
-            }
+            },
         );
         return data;
     } catch (err) {
-        return { error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối" };
+        return {
+            error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối",
+        };
     }
 }
 
@@ -1099,7 +1348,11 @@ async function fetchViolationCheck(cookie) {
 function mapViolationResult(account, raw) {
     const d = raw?.results?.[0];
     if (!raw || raw.error || raw.code !== 0 || !d) {
-        return { key: account, owner: getOwner(account), error: raw?.error || `Lỗi API (code ${raw?.code ?? "?"})` };
+        return {
+            key: account,
+            owner: getOwner(account),
+            error: raw?.error || `Lỗi API (code ${raw?.code ?? "?"})`,
+        };
     }
     const lh = d.live_health || {};
     return {
@@ -1144,20 +1397,46 @@ function mapViolationResult(account, raw) {
 app.get("/api/violations", async (req, res) => {
     try {
         const force = req.query.refresh === "1";
-        if (!force && violationsCache.data && Date.now() - violationsCache.at < VIOLATIONS_CACHE_TTL) {
-            return res.json({ success: true, accounts: violationsCache.data, fetchedAt: violationsCache.at, cached: true });
+        if (
+            !force &&
+            violationsCache.data &&
+            Date.now() - violationsCache.at < VIOLATIONS_CACHE_TTL
+        ) {
+            return res.json({
+                success: true,
+                accounts: violationsCache.data,
+                fetchedAt: violationsCache.at,
+                cached: true,
+            });
         }
 
         if (!isLiveCartDbConnected()) {
-            return res.status(503).json({ success: false, error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)" });
+            return res
+                .status(503)
+                .json({
+                    success: false,
+                    error: "MongoDB chưa kết nối (thiếu MONGODB_URI trên server)",
+                });
         }
         const saved = await getViolationCookiesFromMongo();
-        const settled = await runPool(saved, (d) => fetchViolationCheck(d.cookie), CONCURRENCY, statsBackoff);
-        const accounts = settled.map((r, i) => mapViolationResult(saved[i].account, r));
+        const settled = await runPool(
+            saved,
+            (d) => fetchViolationCheck(d.cookie),
+            CONCURRENCY,
+            statsBackoff,
+        );
+        const accounts = settled.map((r, i) =>
+            mapViolationResult(saved[i].account, r),
+        );
 
         violationsCache.data = accounts;
         violationsCache.at = Date.now();
-        res.json({ success: true, accounts, fetchedAt: violationsCache.at, cached: false });
+        res.json({
+            success: true,
+            accounts,
+            fetchedAt: violationsCache.at,
+            cached: false,
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -1175,8 +1454,8 @@ function dayRange(dateStr) {
 async function fetchCommissionPage(spcSt, pageNum, start, end) {
     const { data } = await axios.get(
         `https://affiliate.shopee.vn/api/v3/report/list` +
-        `?page_size=500&page_num=${pageNum}` +
-        `&purchase_time_s=${start}&purchase_time_e=${end}&version=1`,
+            `?page_size=500&page_num=${pageNum}` +
+            `&purchase_time_s=${start}&purchase_time_e=${end}&version=1`,
         {
             headers: {
                 cookie: `SPC_ST=${spcSt}`,
@@ -1189,7 +1468,7 @@ async function fetchCommissionPage(spcSt, pageNum, start, end) {
                 dnt: "1",
             },
             timeout: 10000,
-        }
+        },
     );
     return data;
 }
@@ -1208,7 +1487,7 @@ function isLiveOrder(o) {
 // Trả về nhãn nguồn chuẩn hoá dùng chung cho cả object đơn lẻ và flatOrders
 function classifySource(o) {
     if (isVideoOrder(o)) return "video";
-    if (isLiveOrder(o))  return "live";
+    if (isLiveOrder(o)) return "live";
     return "other";
 }
 
@@ -1230,7 +1509,9 @@ function classifySource(o) {
 // — Shopee trả về rõ nghĩa, không cần đoán số — thay vì suy diễn từ
 // conversion_status ở cấp checkout.
 function normalizeOrderStatus(ord, o) {
-    const raw = String(ord?.order_status || o?.checkout_status || "").toUpperCase();
+    const raw = String(
+        ord?.order_status || o?.checkout_status || "",
+    ).toUpperCase();
     if (raw.includes("CANCEL") || raw === "INVALID") return "cancelled";
     if (raw.includes("RETURN")) return "returned";
     if (raw === "COMPLETED") return "completed";
@@ -1248,13 +1529,18 @@ function calcCommission(orders, filterFn = null) {
     for (const o of orders) {
         // Huỷ ở cấp checkout khi TẤT CẢ đơn con trong checkout đều bị huỷ/trả
         // (dùng order_status từng đơn, không còn đoán theo conversion_status).
-        const allCancelled = (o.orders?.length ? o.orders : [null])
-            .every((ord) => { const s = normalizeOrderStatus(ord, o); return s === "cancelled" || s === "returned"; });
+        const allCancelled = (o.orders?.length ? o.orders : [null]).every(
+            (ord) => {
+                const s = normalizeOrderStatus(ord, o);
+                return s === "cancelled" || s === "returned";
+            },
+        );
         if (allCancelled) continue; // bỏ đơn huỷ
         if (filterFn && !filterFn(o)) continue;
-        sumRaw += Number(o.linked_mcn_commission_rate) === 100000
-            ? o.estimated_total_commission_with_mcn
-            : o.estimated_total_commission;
+        sumRaw +=
+            Number(o.linked_mcn_commission_rate) === 100000
+                ? o.estimated_total_commission_with_mcn
+                : o.estimated_total_commission;
     }
     return Math.round(sumRaw / 100000);
 }
@@ -1262,12 +1548,29 @@ function calcCommission(orders, filterFn = null) {
 async function fetchAccountCommission(account, start, end) {
     if (account.deactive === true) return null;
     const spcSt = getSpcStCookie(account);
-    if (!spcSt) return { key: account.key, error: "Không tìm thấy cookie SPC_ST", commission: 0, commissionVideo: 0, commissionLive: 0, commissionOther: 0, orders: [] };
+    if (!spcSt)
+        return {
+            key: account.key,
+            error: "Không tìm thấy cookie SPC_ST",
+            commission: 0,
+            commissionVideo: 0,
+            commissionLive: 0,
+            commissionOther: 0,
+            orders: [],
+        };
 
     try {
         const first = await fetchCommissionPage(spcSt, 1, start, end);
         if (!first?.data || first.data.total_count == null) {
-            return { key: account.key, error: "Cookie hết hạn hoặc phản hồi không hợp lệ", commission: 0, commissionVideo: 0, commissionLive: 0, commissionOther: 0, orders: [] };
+            return {
+                key: account.key,
+                error: "Cookie hết hạn hoặc phản hồi không hợp lệ",
+                commission: 0,
+                commissionVideo: 0,
+                commissionLive: 0,
+                commissionOther: 0,
+                orders: [],
+            };
         }
 
         const totalCount = first.data.total_count || 0;
@@ -1275,8 +1578,16 @@ async function fetchAccountCommission(account, start, end) {
         let orders = first.data.list || [];
 
         if (totalPages > 1) {
-            const pages = Array.from({ length: totalPages - 1 }, (_, i) => i + 2);
-            const rest = await runPool(pages, (p) => fetchCommissionPage(spcSt, p, start, end), Math.min(4, pages.length), null);
+            const pages = Array.from(
+                { length: totalPages - 1 },
+                (_, i) => i + 2,
+            );
+            const rest = await runPool(
+                pages,
+                (p) => fetchCommissionPage(spcSt, p, start, end),
+                Math.min(4, pages.length),
+                null,
+            );
             for (const r of rest) {
                 if (r?.data?.list) orders = [...orders, ...r.data.list];
             }
@@ -1299,13 +1610,17 @@ async function fetchAccountCommission(account, start, end) {
         for (const o of orders) {
             // Đồng bộ với calcCommission(): huỷ khi TẤT CẢ đơn con bị huỷ/trả
             // (theo order_status từng đơn, không dùng conversion_status nữa).
-            const isCancelled = (o.orders?.length ? o.orders : [null])
-                .every((ord) => { const s = normalizeOrderStatus(ord, o); return s === "cancelled" || s === "returned"; });
+            const isCancelled = (o.orders?.length ? o.orders : [null]).every(
+                (ord) => {
+                    const s = normalizeOrderStatus(ord, o);
+                    return s === "cancelled" || s === "returned";
+                },
+            );
             const commissionRaw = isCancelled
                 ? 0
                 : (Number(o.linked_mcn_commission_rate) === 100000
-                    ? o.estimated_total_commission_with_mcn
-                    : o.estimated_total_commission) / 100000; // đồng, CHƯA làm tròn
+                      ? o.estimated_total_commission_with_mcn
+                      : o.estimated_total_commission) / 100000; // đồng, CHƯA làm tròn
             const source = classifySource(o);
 
             if (o.orders && o.orders.length > 0) {
@@ -1313,42 +1628,48 @@ async function fetchAccountCommission(account, start, end) {
                 // dùng số THÔ (chưa làm tròn) — làm tròn sẽ xử lý ở bước sau,
                 // gộp chung với TẤT CẢ các dòng trong toàn bộ khoảng thời gian.
                 const itemValuesRaw = o.orders.map(
-                    (ord) => (ord.items?.reduce((a, i) => a + (i.actual_amount || 0), 0) || 0) / 100000
+                    (ord) =>
+                        (ord.items?.reduce(
+                            (a, i) => a + (i.actual_amount || 0),
+                            0,
+                        ) || 0) / 100000,
                 );
                 const totalItemValue = itemValuesRaw.reduce((a, v) => a + v, 0);
                 o.orders.forEach((ord, idx) => {
-                    const shareRaw = totalItemValue > 0
-                        ? commissionRaw * (itemValuesRaw[idx] / totalItemValue)
-                        : commissionRaw / o.orders.length;
+                    const shareRaw =
+                        totalItemValue > 0
+                            ? commissionRaw *
+                              (itemValuesRaw[idx] / totalItemValue)
+                            : commissionRaw / o.orders.length;
 
                     const firstItem = ord.items?.[0];
                     rawRows.push({
-                        orderId:      ord.order_sn,
-                        status:       normalizeOrderStatus(ord, o),
+                        orderId: ord.order_sn,
+                        status: normalizeOrderStatus(ord, o),
                         commissionRaw: shareRaw,
-                        itemValue:    Math.round(itemValuesRaw[idx]),
+                        itemValue: Math.round(itemValuesRaw[idx]),
                         purchaseTime: o.purchase_time,
-                        clickTime:    o.click_time,
+                        clickTime: o.click_time,
                         completeTime: o.checkout_complete_time,
-                        productName:  firstItem?.item_name || "",
-                        mcnRate:      o.linked_mcn_commission_rate,
-                        mcnName:      o.linked_mcn_name || "",
+                        productName: firstItem?.item_name || "",
+                        mcnRate: o.linked_mcn_commission_rate,
+                        mcnName: o.linked_mcn_name || "",
                         source,
                     });
                 });
             } else {
                 // fallback nếu không có orders[]
                 rawRows.push({
-                    orderId:      o.checkout_id || "",
-                    status:       normalizeOrderStatus(null, o),
+                    orderId: o.checkout_id || "",
+                    status: normalizeOrderStatus(null, o),
                     commissionRaw,
-                    itemValue:    0,
+                    itemValue: 0,
                     purchaseTime: o.purchase_time,
-                    clickTime:    o.click_time,
+                    clickTime: o.click_time,
                     completeTime: o.checkout_complete_time,
-                    productName:  "",
-                    mcnRate:      o.linked_mcn_commission_rate,
-                    mcnName:      o.linked_mcn_name || "",
+                    productName: "",
+                    mcnRate: o.linked_mcn_commission_rate,
+                    mcnName: o.linked_mcn_name || "",
                     source,
                 });
             }
@@ -1371,7 +1692,10 @@ async function fetchAccountCommission(account, start, end) {
             const totalRaw = rows.reduce((a, r) => a + r.commissionRaw, 0);
             const targetTotal = Math.round(totalRaw);
             const sumFloors = floors.reduce((a, v) => a + v, 0);
-            const remainder = Math.min(Math.max(targetTotal - sumFloors, 0), rows.length);
+            const remainder = Math.min(
+                Math.max(targetTotal - sumFloors, 0),
+                rows.length,
+            );
             const byFrac = rows
                 .map((r, i) => ({ i, frac: r.commissionRaw - floors[i] }))
                 .sort((a, b) => b.frac - a.frac);
@@ -1385,39 +1709,55 @@ async function fetchAccountCommission(account, start, end) {
             const idxs = [];
             const groupRows = [];
             rawRows.forEach((r, i) => {
-                if (r.source === src) { idxs.push(i); groupRows.push(r); }
+                if (r.source === src) {
+                    idxs.push(i);
+                    groupRows.push(r);
+                }
             });
             if (groupRows.length === 0) continue;
             const groupShares = largestRemainderRound(groupRows);
-            idxs.forEach((origIdx, k) => { finalShares[origIdx] = groupShares[k]; });
+            idxs.forEach((origIdx, k) => {
+                finalShares[origIdx] = groupShares[k];
+            });
         }
 
         const flatOrders = rawRows.map((r, i) => ({
-            orderId:      r.orderId,
-            status:       r.status,
-            commission:   finalShares[i],
-            itemValue:    r.itemValue,
+            orderId: r.orderId,
+            status: r.status,
+            commission: finalShares[i],
+            itemValue: r.itemValue,
             purchaseTime: r.purchaseTime,
-            clickTime:    r.clickTime,
+            clickTime: r.clickTime,
             completeTime: r.completeTime,
-            productName:  r.productName,
-            mcnRate:      r.mcnRate,
-            mcnName:      r.mcnName,
-            source:       r.source,
+            productName: r.productName,
+            mcnRate: r.mcnRate,
+            mcnName: r.mcnName,
+            source: r.source,
         }));
 
         return {
             key: account.key,
             error: null,
-            commission: calcCommission(orders),           // tổng hoa hồng (mọi nguồn)
-            commissionVideo: calcCommission(orders, isVideoOrder),                       // riêng phần Shopee Video
-            commissionLive:  calcCommission(orders, isLiveOrder),                        // riêng phần Shopee Live
-            commissionOther: calcCommission(orders, (o) => !isVideoOrder(o) && !isLiveOrder(o)), // phần còn lại (Facebook, untracked...)
+            commission: calcCommission(orders), // tổng hoa hồng (mọi nguồn)
+            commissionVideo: calcCommission(orders, isVideoOrder), // riêng phần Shopee Video
+            commissionLive: calcCommission(orders, isLiveOrder), // riêng phần Shopee Live
+            commissionOther: calcCommission(
+                orders,
+                (o) => !isVideoOrder(o) && !isLiveOrder(o),
+            ), // phần còn lại (Facebook, untracked...)
             totalOrders: totalCount,
             orders: flatOrders,
         };
     } catch (err) {
-        return { key: account.key, error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối", commission: 0, commissionVideo: 0, commissionLive: 0, commissionOther: 0, orders: [] };
+        return {
+            key: account.key,
+            error: err.response ? `HTTP ${err.response.status}` : "Lỗi kết nối",
+            commission: 0,
+            commissionVideo: 0,
+            commissionLive: 0,
+            commissionOther: 0,
+            orders: [],
+        };
     }
 }
 
@@ -1426,15 +1766,21 @@ async function fetchAccountCommission(account, start, end) {
 // phẩm mới nhất vào Firestore collection "productSnapshots". Doc ID cố định
 // theo account+session nên không bị nhân đôi số liệu khi lưu nhiều lần cùng
 // 1 phiên — chỉ giữ lại số liệu tích luỹ mới nhất tại thời điểm lưu.
-async function saveProductSnapshot(accountKey, sessionId, products, dateVN, sessionTitle) {
+async function saveProductSnapshot(
+    accountKey,
+    sessionId,
+    products,
+    dateVN,
+    sessionTitle,
+) {
     try {
         const docId = `${accountKey}__${sessionId}`;
         const items = (products || []).map((p) => ({
-            id:      p.itemId ?? p.productId ?? null,
-            name:    p.title || "(Không tên)",
+            id: p.itemId ?? p.productId ?? null,
+            name: p.title || "(Không tên)",
             revenue: Number(p.confirmedRevenue) || 0,
-            qty:     Number(p.confirmedItemSold) || 0,
-            orders:  Number(p.confirmedOrderCnt) || 0,
+            qty: Number(p.confirmedItemSold) || 0,
+            orders: Number(p.confirmedOrderCnt) || 0,
         }));
         await setDoc(doc(db, "productSnapshots", docId), {
             accountKey,
@@ -1446,7 +1792,10 @@ async function saveProductSnapshot(accountKey, sessionId, products, dateVN, sess
             products: items,
         });
     } catch (err) {
-        console.warn(`⚠️  Không lưu được snapshot sản phẩm (${accountKey}/${sessionId}):`, err.message);
+        console.warn(
+            `⚠️  Không lưu được snapshot sản phẩm (${accountKey}/${sessionId}):`,
+            err.message,
+        );
     }
 }
 
@@ -1457,20 +1806,49 @@ app.use(express.static(path.join(__dirname, "public")));
 app.get("/api/stats", async (req, res) => {
     try {
         const force = req.query.refresh === "1";
-        if (!force && statsCache.data && Date.now() - statsCache.at < CACHE_TTL) {
-            return res.json({ success: true, data: statsCache.data, fetchedAt: statsCache.at, cached: true });
+        if (
+            !force &&
+            statsCache.data &&
+            Date.now() - statsCache.at < CACHE_TTL
+        ) {
+            return res.json({
+                success: true,
+                data: statsCache.data,
+                fetchedAt: statsCache.at,
+                cached: true,
+            });
         }
         const accounts = await getAccountsFromFirestore();
         const t0 = Date.now();
 
         // Concurrency giới hạn (không phải tuần tự, không phải song song vô hạn)
         // + jitter ngẫu nhiên + backoff thích ứng nếu tỉ lệ lỗi tăng đột biến
-        const settled = await runPool(accounts, fetchAccount, CONCURRENCY, statsBackoff);
-        const results = settled.filter(Boolean).map(r => ({ ...r, owner: getOwner(r.key), cart: getCart(r.key), zalo: getZalo(r.key) }));
+        const settled = await runPool(
+            accounts,
+            fetchAccount,
+            CONCURRENCY,
+            statsBackoff,
+        );
+        const results = settled
+            .filter(Boolean)
+            .map((r) => ({
+                ...r,
+                owner: getOwner(r.key),
+                cart: getCart(r.key),
+                zalo: getZalo(r.key),
+            }));
 
-        console.log(`✅ Stats: ${results.length} accounts in ${Date.now() - t0}ms`);
-        statsCache.data = results; statsCache.at = Date.now();
-        res.json({ success: true, data: results, fetchedAt: statsCache.at, cached: false });
+        console.log(
+            `✅ Stats: ${results.length} accounts in ${Date.now() - t0}ms`,
+        );
+        statsCache.data = results;
+        statsCache.at = Date.now();
+        res.json({
+            success: true,
+            data: results,
+            fetchedAt: statsCache.at,
+            cached: false,
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -1482,48 +1860,97 @@ app.get("/api/session-products", async (req, res) => {
     try {
         const { account, sessionId, sessionTitle, startTime } = req.query;
         if (!account || !sessionId) {
-            return res.status(400).json({ success: false, error: "Thiếu tham số account hoặc sessionId" });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu tham số account hoặc sessionId",
+                });
         }
 
         const cacheKey = `${account}::${sessionId}`;
         const cached = sessionProductsCache[cacheKey];
         if (cached && Date.now() - cached.at < SESSION_PRODUCTS_CACHE_TTL) {
-            return res.json({ success: true, data: cached.data, total: cached.total, cached: true });
+            return res.json({
+                success: true,
+                data: cached.data,
+                total: cached.total,
+                cached: true,
+            });
         }
 
         const accounts = await getAccountsFromFirestore();
         const acc = accounts.find((a) => a.key === account);
-        if (!acc) return res.status(404).json({ success: false, error: "Không tìm thấy tài khoản" });
+        if (!acc)
+            return res
+                .status(404)
+                .json({ success: false, error: "Không tìm thấy tài khoản" });
 
         const spcSt = getSpcStCookie(acc);
-        if (!spcSt) return res.status(400).json({ success: false, error: "Không tìm thấy cookie SPC_ST" });
+        if (!spcSt)
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Không tìm thấy cookie SPC_ST",
+                });
 
         const first = await fetchSessionProducts(spcSt, sessionId, 1, 100);
         if (first.code !== 0) {
-            const msg = first.code === 30001 ? "Cookie hết hạn — cần cập nhật lại" : `Lỗi API (code ${first.code})`;
+            const msg =
+                first.code === 30001
+                    ? "Cookie hết hạn — cần cập nhật lại"
+                    : `Lỗi API (code ${first.code})`;
             return res.status(400).json({ success: false, error: msg });
         }
 
         let products = first.data.list || [];
         const totalPage = first.data.totalPage || 1;
         if (totalPage > 1) {
-            const pages = Array.from({ length: totalPage - 1 }, (_, i) => i + 2);
-            const rest = await runPool(pages, (p) => fetchSessionProducts(spcSt, sessionId, p, 100), Math.min(4, pages.length), null);
+            const pages = Array.from(
+                { length: totalPage - 1 },
+                (_, i) => i + 2,
+            );
+            const rest = await runPool(
+                pages,
+                (p) => fetchSessionProducts(spcSt, sessionId, p, 100),
+                Math.min(4, pages.length),
+                null,
+            );
             for (const r of rest) {
-                if (r?.code === 0 && r.data?.list) products = [...products, ...r.data.list];
+                if (r?.code === 0 && r.data?.list)
+                    products = [...products, ...r.data.list];
             }
         }
 
-        sessionProductsCache[cacheKey] = { data: products, total: first.data.total, at: Date.now() };
-        res.json({ success: true, data: products, total: first.data.total, cached: false });
+        sessionProductsCache[cacheKey] = {
+            data: products,
+            total: first.data.total,
+            at: Date.now(),
+        };
+        res.json({
+            success: true,
+            data: products,
+            total: first.data.total,
+            cached: false,
+        });
 
         // Lưu snapshot cho báo cáo top sản phẩm — chạy nền, không chặn response.
-        const startMs = startTime ? (Number(startTime) < 1e12 ? Number(startTime) * 1000 : Number(startTime)) : Date.now();
-        const dateVN = new Date(startMs + 7 * 3600_000).toISOString().slice(0, 10);
+        const startMs = startTime
+            ? Number(startTime) < 1e12
+                ? Number(startTime) * 1000
+                : Number(startTime)
+            : Date.now();
+        const dateVN = new Date(startMs + 7 * 3600_000)
+            .toISOString()
+            .slice(0, 10);
         saveProductSnapshot(account, sessionId, products, dateVN, sessionTitle);
     } catch (err) {
         console.error(err);
-        res.status(500).json({ success: false, error: err.response ? `HTTP ${err.response.status}` : err.message });
+        res.status(500).json({
+            success: false,
+            error: err.response ? `HTTP ${err.response.status}` : err.message,
+        });
     }
 });
 
@@ -1531,16 +1958,35 @@ app.get("/api/session-products", async (req, res) => {
 // Lấy hoa hồng cho 1 ngày (dùng chung cho route /api/commission và cron đồng bộ Sheet)
 async function getCommissionForDate(dateStr, force = false) {
     const cacheKey = dateStr;
-    if (!force && commCache[cacheKey] && Date.now() - commCache[cacheKey].at < COMM_CACHE_TTL) {
-        return { data: commCache[cacheKey].data, fetchedAt: commCache[cacheKey].at, cached: true };
+    if (
+        !force &&
+        commCache[cacheKey] &&
+        Date.now() - commCache[cacheKey].at < COMM_CACHE_TTL
+    ) {
+        return {
+            data: commCache[cacheKey].data,
+            fetchedAt: commCache[cacheKey].at,
+            cached: true,
+        };
     }
 
     const { start, end } = dayRange(dateStr);
     const accounts = await getAccountsFromFirestore();
     const t0 = Date.now();
 
-    const settled = await runPool(accounts, (a) => fetchAccountCommission(a, start, end), CONCURRENCY, commBackoff);
-    const results = settled.filter(Boolean).map(r => ({ ...r, owner: getOwner(r.key), ownerVideo: getOwnerVideo(r.key) }));
+    const settled = await runPool(
+        accounts,
+        (a) => fetchAccountCommission(a, start, end),
+        CONCURRENCY,
+        commBackoff,
+    );
+    const results = settled
+        .filter(Boolean)
+        .map((r) => ({
+            ...r,
+            owner: getOwner(r.key),
+            ownerVideo: getOwnerVideo(r.key),
+        }));
 
     // Bổ sung acc có trên Sheet nhưng CHƯA TỪNG add cookie (không có document
     // nào trong Firestore) — nếu không thêm thủ công ở đây, nhóm acc này sẽ
@@ -1552,14 +1998,19 @@ async function getCommissionForDate(dateStr, force = false) {
         results.push({
             key: sheetKey,
             error: "Chưa add cookie (chưa có trong hệ thống)",
-            commission: 0, commissionVideo: 0, commissionLive: 0, commissionOther: 0,
+            commission: 0,
+            commissionVideo: 0,
+            commissionLive: 0,
+            commissionOther: 0,
             orders: [],
             owner: getOwner(sheetKey),
             ownerVideo: getOwnerVideo(sheetKey),
         });
     }
 
-    console.log(`✅ Commission [${dateStr}]: ${results.length} accounts in ${Date.now() - t0}ms`);
+    console.log(
+        `✅ Commission [${dateStr}]: ${results.length} accounts in ${Date.now() - t0}ms`,
+    );
 
     commCache[cacheKey] = { data: results, at: Date.now() };
     return { data: results, fetchedAt: commCache[cacheKey].at, cached: false };
@@ -1568,11 +2019,16 @@ async function getCommissionForDate(dateStr, force = false) {
 app.get("/api/commission", async (req, res) => {
     try {
         // Ngày mặc định: hôm nay theo GMT+7
-        const todayVN = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
-        const dateStr  = req.query.date || todayVN;
-        const force    = req.query.refresh === "1";
+        const todayVN = new Date(Date.now() + 7 * 3600_000)
+            .toISOString()
+            .slice(0, 10);
+        const dateStr = req.query.date || todayVN;
+        const force = req.query.refresh === "1";
 
-        const { data, fetchedAt, cached } = await getCommissionForDate(dateStr, force);
+        const { data, fetchedAt, cached } = await getCommissionForDate(
+            dateStr,
+            force,
+        );
         res.json({ success: true, data, fetchedAt, cached, date: dateStr });
     } catch (err) {
         console.error(err);
@@ -1588,37 +2044,61 @@ const MAX_RANGE_DAYS = 31;
 
 function daysBetweenInclusive(fromStr, toStr) {
     const a = new Date(fromStr + "T00:00:00+07:00");
-    const b = new Date(toStr   + "T00:00:00+07:00");
+    const b = new Date(toStr + "T00:00:00+07:00");
     return Math.round((b - a) / 86_400_000) + 1;
 }
 
 async function getCommissionForRange(fromStr, toStr, force = false) {
     const cacheKey = `${fromStr}_${toStr}`;
-    if (!force && commCache[cacheKey] && Date.now() - commCache[cacheKey].at < COMM_CACHE_TTL) {
-        return { data: commCache[cacheKey].data, fetchedAt: commCache[cacheKey].at, cached: true };
+    if (
+        !force &&
+        commCache[cacheKey] &&
+        Date.now() - commCache[cacheKey].at < COMM_CACHE_TTL
+    ) {
+        return {
+            data: commCache[cacheKey].data,
+            fetchedAt: commCache[cacheKey].at,
+            cached: true,
+        };
     }
 
     const start = dayRange(fromStr).start;
-    const end   = dayRange(toStr).end;
+    const end = dayRange(toStr).end;
     const accounts = await getAccountsFromFirestore();
     const t0 = Date.now();
 
-    const settled = await runPool(accounts, (a) => fetchAccountCommission(a, start, end), CONCURRENCY, commBackoff);
-    const results = settled.filter(Boolean).map(r => ({ ...r, owner: getOwner(r.key), ownerVideo: getOwnerVideo(r.key) }));
+    const settled = await runPool(
+        accounts,
+        (a) => fetchAccountCommission(a, start, end),
+        CONCURRENCY,
+        commBackoff,
+    );
+    const results = settled
+        .filter(Boolean)
+        .map((r) => ({
+            ...r,
+            owner: getOwner(r.key),
+            ownerVideo: getOwnerVideo(r.key),
+        }));
 
     // Xem giải thích ở getCommissionForDate() — cùng lý do, cùng cách bổ sung.
     for (const sheetKey of getSheetAccountsMissingFromFirestore(accounts)) {
         results.push({
             key: sheetKey,
             error: "Chưa add cookie (chưa có trong hệ thống)",
-            commission: 0, commissionVideo: 0, commissionLive: 0, commissionOther: 0,
+            commission: 0,
+            commissionVideo: 0,
+            commissionLive: 0,
+            commissionOther: 0,
             orders: [],
             owner: getOwner(sheetKey),
             ownerVideo: getOwnerVideo(sheetKey),
         });
     }
 
-    console.log(`✅ Commission [${fromStr} → ${toStr}]: ${results.length} accounts in ${Date.now() - t0}ms`);
+    console.log(
+        `✅ Commission [${fromStr} → ${toStr}]: ${results.length} accounts in ${Date.now() - t0}ms`,
+    );
 
     commCache[cacheKey] = { data: results, at: Date.now() };
     return { data: results, fetchedAt: commCache[cacheKey].at, cached: false };
@@ -1629,18 +2109,48 @@ app.get("/api/commission-range", async (req, res) => {
         const { from, to } = req.query;
         const force = req.query.refresh === "1";
         if (!from || !to) {
-            return res.status(400).json({ success: false, error: "Thiếu tham số from hoặc to (dạng YYYY-MM-DD)" });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu tham số from hoặc to (dạng YYYY-MM-DD)",
+                });
         }
-        if (new Date(from + "T00:00:00+07:00") > new Date(to + "T00:00:00+07:00")) {
-            return res.status(400).json({ success: false, error: "Ngày bắt đầu phải trước ngày kết thúc" });
+        if (
+            new Date(from + "T00:00:00+07:00") >
+            new Date(to + "T00:00:00+07:00")
+        ) {
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Ngày bắt đầu phải trước ngày kết thúc",
+                });
         }
         const numDays = daysBetweenInclusive(from, to);
         if (numDays > MAX_RANGE_DAYS) {
-            return res.status(400).json({ success: false, error: `Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)` });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: `Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)`,
+                });
         }
 
-        const { data, fetchedAt, cached } = await getCommissionForRange(from, to, force);
-        res.json({ success: true, data, fetchedAt, cached, from, to, days: numDays });
+        const { data, fetchedAt, cached } = await getCommissionForRange(
+            from,
+            to,
+            force,
+        );
+        res.json({
+            success: true,
+            data,
+            fetchedAt,
+            cached,
+            from,
+            to,
+            days: numDays,
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -1659,13 +2169,23 @@ app.get("/api/commission-range", async (req, res) => {
 async function getCommissionMatrixForDays(fromStr, toStr, force = false) {
     const numDays = daysBetweenInclusive(fromStr, toStr);
     if (numDays > MAX_RANGE_DAYS) {
-        throw new Error(`Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)`);
+        throw new Error(
+            `Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)`,
+        );
     }
-    const dayList = Array.from({ length: numDays }, (_, i) => addDaysStr(fromStr, i));
+    const dayList = Array.from({ length: numDays }, (_, i) =>
+        addDaysStr(fromStr, i),
+    );
 
     const accountsMap = {}; // key -> { key, owner, ownerVideo, byDay: { "yyyy-mm-dd": {...} } }
     const ensureAccount = (key, owner, ownerVideo) => {
-        if (!accountsMap[key]) accountsMap[key] = { key, owner: owner || null, ownerVideo: ownerVideo || null, byDay: {} };
+        if (!accountsMap[key])
+            accountsMap[key] = {
+                key,
+                owner: owner || null,
+                ownerVideo: ownerVideo || null,
+                byDay: {},
+            };
         return accountsMap[key];
     };
 
@@ -1676,16 +2196,18 @@ async function getCommissionMatrixForDays(fromStr, toStr, force = false) {
             acc.byDay[day] = r.error
                 ? { error: r.error }
                 : {
-                    commission:      r.commission || 0,
-                    commissionLive:  r.commissionLive || 0,
-                    commissionVideo: r.commissionVideo || 0,
-                    commissionOther: r.commissionOther || 0,
-                    totalOrders:     r.totalOrders || 0,
-                };
+                      commission: r.commission || 0,
+                      commissionLive: r.commissionLive || 0,
+                      commissionVideo: r.commissionVideo || 0,
+                      commissionOther: r.commissionOther || 0,
+                      totalOrders: r.totalOrders || 0,
+                  };
         }
     }
 
-    const accounts = Object.values(accountsMap).sort((a, b) => a.key.localeCompare(b.key));
+    const accounts = Object.values(accountsMap).sort((a, b) =>
+        a.key.localeCompare(b.key),
+    );
     return { days: dayList, accounts };
 }
 
@@ -1694,12 +2216,29 @@ app.get("/api/commission-matrix", async (req, res) => {
         const { from, to } = req.query;
         const force = req.query.refresh === "1";
         if (!from || !to) {
-            return res.status(400).json({ success: false, error: "Thiếu tham số from hoặc to (dạng YYYY-MM-DD)" });
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu tham số from hoặc to (dạng YYYY-MM-DD)",
+                });
         }
-        if (new Date(from + "T00:00:00+07:00") > new Date(to + "T00:00:00+07:00")) {
-            return res.status(400).json({ success: false, error: "Ngày bắt đầu phải trước ngày kết thúc" });
+        if (
+            new Date(from + "T00:00:00+07:00") >
+            new Date(to + "T00:00:00+07:00")
+        ) {
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Ngày bắt đầu phải trước ngày kết thúc",
+                });
         }
-        const { days, accounts } = await getCommissionMatrixForDays(from, to, force);
+        const { days, accounts } = await getCommissionMatrixForDays(
+            from,
+            to,
+            force,
+        );
         res.json({ success: true, from, to, days, accounts });
     } catch (err) {
         console.error(err);
@@ -1713,38 +2252,53 @@ app.get("/api/commission-matrix", async (req, res) => {
 function yesterdayVN() {
     const nowVN = new Date(Date.now() + 7 * 3600_000);
     nowVN.setUTCDate(nowVN.getUTCDate() - 1);
-    const iso = nowVN.toISOString().slice(0, 10);           // yyyy-mm-dd
+    const iso = nowVN.toISOString().slice(0, 10); // yyyy-mm-dd
     const [y, m, d] = iso.split("-");
     return { iso, display: `${d}/${m}/${y}` };
 }
 
 async function runDailySheetSync(dateOverride = null) {
     const { iso, display } = dateOverride
-        ? { iso: dateOverride, display: dateOverride.split("-").reverse().join("/") }
+        ? {
+              iso: dateOverride,
+              display: dateOverride.split("-").reverse().join("/"),
+          }
         : yesterdayVN();
     const dayLabel = formatDayLabel(iso); // "dd.mm", vd "13.07" — khớp định dạng cột có sẵn trong tab PHỤ TRÁCH
- 
-    console.log(`🔄 Đồng bộ Sheet: lấy hoa hồng ngày ${iso} (hiển thị ${display}, nhãn cột ${dayLabel})...`);
+
+    console.log(
+        `🔄 Đồng bộ Sheet: lấy hoa hồng ngày ${iso} (hiển thị ${display}, nhãn cột ${dayLabel})...`,
+    );
     const { data } = await getCommissionForDate(iso, true);
- 
-    const rows = data.map(acc => ({
+
+    const rows = data.map((acc) => ({
         key: acc.key,
         value: acc.error ? acc.error : (acc.commissionLive ?? 0),
     }));
- 
+
     const hhResult = await syncCommissionToSheet(display, rows);
-    console.log(`✅ [HH] Đã ghi đè snapshot ngày ${display}: ${hhResult.rows} tài khoản`);
- 
+    console.log(
+        `✅ [HH] Đã ghi đè snapshot ngày ${display}: ${hhResult.rows} tài khoản`,
+    );
+
     const ptResult = await syncCommissionToPhuTrachSheet(dayLabel);
-    console.log(`✅ [PHỤ TRÁCH] Đã dùng cột ${ptResult.column}, tính + đóng băng ${ptResult.rows} dòng (${ptResult.cleared} ô lỗi đã xoá trống)`);
- 
+    console.log(
+        `✅ [PHỤ TRÁCH] Đã dùng cột ${ptResult.column}, tính + đóng băng ${ptResult.rows} dòng (${ptResult.cleared} ô lỗi đã xoá trống)`,
+    );
+
     return { date: display, dayLabel, hh: hhResult, phuTrach: ptResult };
 }
 
 // Chạy lúc 9h sáng mỗi ngày theo giờ Việt Nam (GMT+7), lấy hoa hồng NGÀY HÔM QUA
-cron.schedule("0 9 * * *", () => {
-    runDailySheetSync().catch(err => console.error("❌ Lỗi đồng bộ Sheet (cron):", err.message));
-}, { timezone: "Asia/Ho_Chi_Minh" });
+cron.schedule(
+    "0 9 * * *",
+    () => {
+        runDailySheetSync().catch((err) =>
+            console.error("❌ Lỗi đồng bộ Sheet (cron):", err.message),
+        );
+    },
+    { timezone: "Asia/Ho_Chi_Minh" },
+);
 
 // Kích hoạt thủ công để test ngay, không cần chờ 9h sáng.
 // Gọi: POST /api/sync-sheet  (mặc định lấy hôm qua)
@@ -1769,11 +2323,16 @@ app.post("/api/sync-sheet", async (req, res) => {
 // tốn thêm request nào tới Shopee).
 async function runDailyVideoSheetSync(dateOverride = null) {
     const { iso, display } = dateOverride
-        ? { iso: dateOverride, display: dateOverride.split("-").reverse().join("/") }
+        ? {
+              iso: dateOverride,
+              display: dateOverride.split("-").reverse().join("/"),
+          }
         : yesterdayVN();
     const dayLabel = formatDayLabel(iso);
 
-    console.log(`🔄 [Video] Đồng bộ Sheet: lấy hoa hồng Video ngày ${iso} (hiển thị ${display}, nhãn cột ${dayLabel})...`);
+    console.log(
+        `🔄 [Video] Đồng bộ Sheet: lấy hoa hồng Video ngày ${iso} (hiển thị ${display}, nhãn cột ${dayLabel})...`,
+    );
     const { data } = await getCommissionForDate(iso, true);
 
     const valuesByAccount = {};
@@ -1783,16 +2342,24 @@ async function runDailyVideoSheetSync(dateOverride = null) {
     }
 
     const result = await syncCommissionVideoToSheet(dayLabel, valuesByAccount);
-    console.log(`✅ [Video] Đã ghi cột ${result.column} (${result.isNewColumn ? "mới" : "đã có sẵn"}) trong tab VIDEO: khớp ${result.matched}/${result.rows} tài khoản`);
+    console.log(
+        `✅ [Video] Đã ghi cột ${result.column} (${result.isNewColumn ? "mới" : "đã có sẵn"}) trong tab VIDEO: khớp ${result.matched}/${result.rows} tài khoản`,
+    );
 
     return { date: display, dayLabel, ...result };
 }
 
 // Chạy 9h05 sáng mỗi ngày theo giờ Việt Nam (5 phút sau cron Live ở trên, để
 // tránh dồn 2 đợt gọi Shopee cùng 1 thời điểm) — lấy hoa hồng Video NGÀY HÔM QUA.
-cron.schedule("5 9 * * *", () => {
-    runDailyVideoSheetSync().catch(err => console.error("❌ [Video] Lỗi đồng bộ Sheet (cron):", err.message));
-}, { timezone: "Asia/Ho_Chi_Minh" });
+cron.schedule(
+    "5 9 * * *",
+    () => {
+        runDailyVideoSheetSync().catch((err) =>
+            console.error("❌ [Video] Lỗi đồng bộ Sheet (cron):", err.message),
+        );
+    },
+    { timezone: "Asia/Ho_Chi_Minh" },
+);
 
 // Kích hoạt thủ công để test ngay, không cần chờ 9h05 sáng.
 // Gọi: POST /api/sync-sheet-video  (mặc định lấy hôm qua)
@@ -1820,10 +2387,24 @@ async function runMissingCommissionSync(dateStr) {
 
     const missing = await getMissingCommissionAccounts(dayLabel);
     if (!missing) {
-        return { date: dateStr, dayLabel, found: false, message: `Chưa có cột ngày ${dayLabel} trong tab PHỤ TRÁCH — cần đồng bộ đầy đủ ngày đó trước (POST /api/sync-sheet)` };
+        return {
+            date: dateStr,
+            dayLabel,
+            found: false,
+            message: `Chưa có cột ngày ${dayLabel} trong tab PHỤ TRÁCH — cần đồng bộ đầy đủ ngày đó trước (POST /api/sync-sheet)`,
+        };
     }
     if (missing.accounts.length === 0) {
-        return { date: dateStr, dayLabel, found: true, missingCount: 0, attempted: 0, filled: 0, stillError: 0, message: "Không có tài khoản nào bị trống ở ngày này" };
+        return {
+            date: dateStr,
+            dayLabel,
+            found: true,
+            missingCount: 0,
+            attempted: 0,
+            filled: 0,
+            stillError: 0,
+            message: "Không có tài khoản nào bị trống ở ngày này",
+        };
     }
 
     const { start, end } = dayRange(dateStr);
@@ -1845,8 +2426,15 @@ async function runMissingCommissionSync(dateStr) {
         else notFoundInFirestore.push(sheetAccount);
     }
 
-    console.log(`🔄 [Điền thiếu] Ngày ${dayLabel}: đang trống ${missing.accounts.length} tài khoản, khớp được ${targets.length} với Firestore (${notFoundInFirestore.length} không khớp)...`);
-    const settled = await runPool(targets, (t) => fetchAccountCommission(t.firestoreAccount, start, end), CONCURRENCY, commBackoff);
+    console.log(
+        `🔄 [Điền thiếu] Ngày ${dayLabel}: đang trống ${missing.accounts.length} tài khoản, khớp được ${targets.length} với Firestore (${notFoundInFirestore.length} không khớp)...`,
+    );
+    const settled = await runPool(
+        targets,
+        (t) => fetchAccountCommission(t.firestoreAccount, start, end),
+        CONCURRENCY,
+        commBackoff,
+    );
 
     // Ghi theo ĐÚNG chuỗi account như trên sheet (sheetAccount), không phải
     // theo key trong Firestore (có thể lệch case) — để fillMissingCommissionValues
@@ -1856,18 +2444,29 @@ async function runMissingCommissionSync(dateStr) {
     for (let i = 0; i < settled.length; i++) {
         const r = settled[i];
         const sheetAccount = targets[i].sheetAccount;
-        if (!r || r.error) { stillError++; continue; } // vẫn lỗi (cookie chưa cập nhật xong) → giữ trống, không ghi gì cả
+        if (!r || r.error) {
+            stillError++;
+            continue;
+        } // vẫn lỗi (cookie chưa cập nhật xong) → giữ trống, không ghi gì cả
         valuesByAccount[sheetAccount] = r.commissionLive ?? 0;
     }
 
-    const { filled, notFoundInSheet } = await fillMissingCommissionValues(dayLabel, valuesByAccount);
-    console.log(`✅ [Điền thiếu] Ngày ${dayLabel}: điền được ${filled}/${missing.accounts.length}, còn ${stillError} vẫn lỗi, ${notFoundInFirestore.length} không khớp Firestore`);
+    const { filled, notFoundInSheet } = await fillMissingCommissionValues(
+        dayLabel,
+        valuesByAccount,
+    );
+    console.log(
+        `✅ [Điền thiếu] Ngày ${dayLabel}: điền được ${filled}/${missing.accounts.length}, còn ${stillError} vẫn lỗi, ${notFoundInFirestore.length} không khớp Firestore`,
+    );
 
     return {
-        date: dateStr, dayLabel, found: true,
+        date: dateStr,
+        dayLabel,
+        found: true,
         missingCount: missing.accounts.length,
         attempted: targets.length,
-        filled, stillError,
+        filled,
+        stillError,
         notFoundInFirestore, // tài khoản trống trên sheet nhưng không khớp được account nào trong Firestore (kể cả sau khi chuẩn hoá) — có thể đã bị xoá/đổi tên hẳn, cần kiểm tra tay
         notFoundInSheet, // trường hợp hiếm: account fetch thành công nhưng lúc ghi lại không còn thấy trên sheet (sheet vừa bị sửa cấu trúc giữa chừng)
     };
@@ -1878,20 +2477,39 @@ async function runMissingCommissionSync(dateStr) {
 app.get("/api/missing-commission", async (req, res) => {
     try {
         const { date } = req.query;
-        if (!date) return res.status(400).json({ success: false, error: "Thiếu tham số date (dạng yyyy-mm-dd)" });
+        if (!date)
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu tham số date (dạng yyyy-mm-dd)",
+                });
         const dayLabel = formatDayLabel(date);
         const missing = await getMissingCommissionAccounts(dayLabel);
-        if (!missing) return res.json({ success: true, date, dayLabel, found: false, count: 0, accounts: [] });
+        if (!missing)
+            return res.json({
+                success: true,
+                date,
+                dayLabel,
+                found: false,
+                count: 0,
+                accounts: [],
+            });
 
         // Kiểm luôn xem account nào trong số này KHÔNG khớp được với Firestore
         // (dù đã chuẩn hoá hoa/thường + khoảng trắng) — để biết trước account
         // nào gọi "Điền ngay" cũng sẽ không giúp được gì (cần sửa tay).
         const allAccounts = await getAccountsFromFirestore();
         const normSet = new Set(allAccounts.map((a) => normKey(a.key)));
-        const notFoundInFirestore = missing.accounts.filter((acc) => !normSet.has(normKey(acc)));
+        const notFoundInFirestore = missing.accounts.filter(
+            (acc) => !normSet.has(normKey(acc)),
+        );
 
         res.json({
-            success: true, date, dayLabel, found: true,
+            success: true,
+            date,
+            dayLabel,
+            found: true,
             count: missing.accounts.length,
             accounts: missing.accounts,
             notFoundInFirestore,
@@ -1923,10 +2541,24 @@ async function runMissingCommissionVideoSync(dateStr) {
 
     const missing = await getMissingCommissionVideoAccounts(dayLabel);
     if (!missing) {
-        return { date: dateStr, dayLabel, found: false, message: `Chưa có cột ngày ${dayLabel} trong tab VIDEO — cần đồng bộ đầy đủ ngày đó trước (POST /api/sync-sheet-video)` };
+        return {
+            date: dateStr,
+            dayLabel,
+            found: false,
+            message: `Chưa có cột ngày ${dayLabel} trong tab VIDEO — cần đồng bộ đầy đủ ngày đó trước (POST /api/sync-sheet-video)`,
+        };
     }
     if (missing.accounts.length === 0) {
-        return { date: dateStr, dayLabel, found: true, missingCount: 0, attempted: 0, filled: 0, stillError: 0, message: "Không có tài khoản nào bị trống ở ngày này" };
+        return {
+            date: dateStr,
+            dayLabel,
+            found: true,
+            missingCount: 0,
+            attempted: 0,
+            filled: 0,
+            stillError: 0,
+            message: "Không có tài khoản nào bị trống ở ngày này",
+        };
     }
 
     const { start, end } = dayRange(dateStr);
@@ -1943,26 +2575,44 @@ async function runMissingCommissionVideoSync(dateStr) {
         else notFoundInFirestore.push(sheetAccount);
     }
 
-    console.log(`🔄 [Video Điền thiếu] Ngày ${dayLabel}: đang trống ${missing.accounts.length} tài khoản, khớp được ${targets.length} với Firestore (${notFoundInFirestore.length} không khớp)...`);
-    const settled = await runPool(targets, (t) => fetchAccountCommission(t.firestoreAccount, start, end), CONCURRENCY, commBackoff);
+    console.log(
+        `🔄 [Video Điền thiếu] Ngày ${dayLabel}: đang trống ${missing.accounts.length} tài khoản, khớp được ${targets.length} với Firestore (${notFoundInFirestore.length} không khớp)...`,
+    );
+    const settled = await runPool(
+        targets,
+        (t) => fetchAccountCommission(t.firestoreAccount, start, end),
+        CONCURRENCY,
+        commBackoff,
+    );
 
     const valuesByAccount = {};
     let stillError = 0;
     for (let i = 0; i < settled.length; i++) {
         const r = settled[i];
         const sheetAccount = targets[i].sheetAccount;
-        if (!r || r.error) { stillError++; continue; }
+        if (!r || r.error) {
+            stillError++;
+            continue;
+        }
         valuesByAccount[sheetAccount] = r.commissionVideo ?? 0;
     }
 
-    const { filled, notFoundInSheet } = await fillMissingCommissionVideoValues(dayLabel, valuesByAccount);
-    console.log(`✅ [Video Điền thiếu] Ngày ${dayLabel}: điền được ${filled}/${missing.accounts.length}, còn ${stillError} vẫn lỗi, ${notFoundInFirestore.length} không khớp Firestore`);
+    const { filled, notFoundInSheet } = await fillMissingCommissionVideoValues(
+        dayLabel,
+        valuesByAccount,
+    );
+    console.log(
+        `✅ [Video Điền thiếu] Ngày ${dayLabel}: điền được ${filled}/${missing.accounts.length}, còn ${stillError} vẫn lỗi, ${notFoundInFirestore.length} không khớp Firestore`,
+    );
 
     return {
-        date: dateStr, dayLabel, found: true,
+        date: dateStr,
+        dayLabel,
+        found: true,
         missingCount: missing.accounts.length,
         attempted: targets.length,
-        filled, stillError,
+        filled,
+        stillError,
         notFoundInFirestore,
         notFoundInSheet,
     };
@@ -1973,17 +2623,36 @@ async function runMissingCommissionVideoSync(dateStr) {
 app.get("/api/missing-commission-video", async (req, res) => {
     try {
         const { date } = req.query;
-        if (!date) return res.status(400).json({ success: false, error: "Thiếu tham số date (dạng yyyy-mm-dd)" });
+        if (!date)
+            return res
+                .status(400)
+                .json({
+                    success: false,
+                    error: "Thiếu tham số date (dạng yyyy-mm-dd)",
+                });
         const dayLabel = formatDayLabel(date);
         const missing = await getMissingCommissionVideoAccounts(dayLabel);
-        if (!missing) return res.json({ success: true, date, dayLabel, found: false, count: 0, accounts: [] });
+        if (!missing)
+            return res.json({
+                success: true,
+                date,
+                dayLabel,
+                found: false,
+                count: 0,
+                accounts: [],
+            });
 
         const allAccounts = await getAccountsFromFirestore();
         const normSet = new Set(allAccounts.map((a) => normKey(a.key)));
-        const notFoundInFirestore = missing.accounts.filter((acc) => !normSet.has(normKey(acc)));
+        const notFoundInFirestore = missing.accounts.filter(
+            (acc) => !normSet.has(normKey(acc)),
+        );
 
         res.json({
-            success: true, date, dayLabel, found: true,
+            success: true,
+            date,
+            dayLabel,
+            found: true,
             count: missing.accounts.length,
             accounts: missing.accounts,
             notFoundInFirestore,
@@ -2014,11 +2683,14 @@ app.post("/api/sync-sheet-video-missing", async (req, res) => {
 // nhầm là ngày 25 → mọi phép +N ngày bị lùi 1 ngày. Thay vào đó cộng thẳng
 // bằng mili-giây rồi quy đổi lại ngày theo GMT+7.
 function addDaysStr(dateStr, n) {
-    const instant = new Date(dateStr + "T00:00:00+07:00").getTime() + n * 86_400_000;
+    const instant =
+        new Date(dateStr + "T00:00:00+07:00").getTime() + n * 86_400_000;
     return new Date(instant + 7 * 3600_000).toISOString().slice(0, 10);
 }
 function mondayOfWeek(dateStr) {
-    const vn = new Date(new Date(dateStr + "T00:00:00+07:00").getTime() + 7 * 3600_000);
+    const vn = new Date(
+        new Date(dateStr + "T00:00:00+07:00").getTime() + 7 * 3600_000,
+    );
     const dow = vn.getUTCDay(); // 0=CN..6=T7, đọc theo UTC của instant đã shift +7h = đúng thứ ở GMT+7
     const diff = dow === 0 ? -6 : 1 - dow;
     return addDaysStr(dateStr, diff);
@@ -2029,34 +2701,53 @@ function groupByOwner(entries) {
     const map = {};
     for (const e of entries) {
         const key = e.owner || "Chưa phân công";
-        if (!map[key]) map[key] = { owner: key, commission: 0, orders: 0, accounts: 0 };
+        if (!map[key])
+            map[key] = { owner: key, commission: 0, orders: 0, accounts: 0 };
         map[key].commission += e.commission || 0;
         map[key].orders += e.orders || 0;
         map[key].accounts += 1;
     }
     const list = Object.values(map).sort((a, b) => b.commission - a.commission);
     const total = list.reduce((a, r) => a + r.commission, 0);
-    return list.map((r) => ({ ...r, share: total > 0 ? r.commission / total : 0 }));
+    return list.map((r) => ({
+        ...r,
+        share: total > 0 ? r.commission / total : 0,
+    }));
 }
 
 // Bảng xếp hạng theo người phụ trách — ?period=day|week&date=YYYY-MM-DD
 app.get("/api/reports/ranking", async (req, res) => {
     try {
         const period = req.query.period === "week" ? "week" : "day";
-        const todayVN = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+        const todayVN = new Date(Date.now() + 7 * 3600_000)
+            .toISOString()
+            .slice(0, 10);
         const dateStr = req.query.date || todayVN;
 
         if (period === "day") {
             const { data } = await getCommissionForDate(dateStr);
-            const entries = data.map((a) => ({ owner: a.owner, commission: a.error ? 0 : (a.commission || 0), orders: a.error ? 0 : (a.totalOrders || 0) }));
-            return res.json({ success: true, period, date: dateStr, ranking: groupByOwner(entries) });
+            const entries = data.map((a) => ({
+                owner: a.owner,
+                commission: a.error ? 0 : a.commission || 0,
+                orders: a.error ? 0 : a.totalOrders || 0,
+            }));
+            return res.json({
+                success: true,
+                period,
+                date: dateStr,
+                ranking: groupByOwner(entries),
+            });
         }
 
         // period === "week" → dùng dữ liệu đã đồng bộ trong tab PHỤ TRÁCH (không gọi lại API Shopee)
         const monday = mondayOfWeek(dateStr);
-        const weekDayLabels = Array.from({ length: 7 }, (_, i) => formatDayLabel(addDaysStr(monday, i)));
+        const weekDayLabels = Array.from({ length: 7 }, (_, i) =>
+            formatDayLabel(addDaysStr(monday, i)),
+        );
         const history = await readPhuTrachHistory(60);
-        const relevantLabels = history.days.filter((d) => weekDayLabels.includes(d));
+        const relevantLabels = history.days.filter((d) =>
+            weekDayLabels.includes(d),
+        );
 
         const entries = [];
         for (const key of history.accounts) {
@@ -2067,7 +2758,14 @@ app.get("/api/reports/ranking", async (req, res) => {
             }
             entries.push({ owner: getOwner(key), commission: sum, orders: 0 });
         }
-        res.json({ success: true, period, date: dateStr, weekStart: monday, days: relevantLabels, ranking: groupByOwner(entries) });
+        res.json({
+            success: true,
+            period,
+            date: dateStr,
+            weekStart: monday,
+            days: relevantLabels,
+            ranking: groupByOwner(entries),
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -2081,16 +2779,31 @@ app.get("/api/reports/ranking", async (req, res) => {
 app.get("/api/reports/ranking-video", async (req, res) => {
     try {
         const { from, to } = req.query;
-        const todayVN = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+        const todayVN = new Date(Date.now() + 7 * 3600_000)
+            .toISOString()
+            .slice(0, 10);
 
         let data, rangeInfo;
         if (from && to) {
-            if (new Date(from + "T00:00:00+07:00") > new Date(to + "T00:00:00+07:00")) {
-                return res.status(400).json({ success: false, error: "Ngày bắt đầu phải trước ngày kết thúc" });
+            if (
+                new Date(from + "T00:00:00+07:00") >
+                new Date(to + "T00:00:00+07:00")
+            ) {
+                return res
+                    .status(400)
+                    .json({
+                        success: false,
+                        error: "Ngày bắt đầu phải trước ngày kết thúc",
+                    });
             }
             const numDays = daysBetweenInclusive(from, to);
             if (numDays > MAX_RANGE_DAYS) {
-                return res.status(400).json({ success: false, error: `Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)` });
+                return res
+                    .status(400)
+                    .json({
+                        success: false,
+                        error: `Khoảng thời gian tối đa ${MAX_RANGE_DAYS} ngày (đang chọn ${numDays} ngày)`,
+                    });
             }
             ({ data } = await getCommissionForRange(from, to));
             rangeInfo = { from, to, days: numDays };
@@ -2104,14 +2817,22 @@ app.get("/api/reports/ranking-video", async (req, res) => {
         // gán ownerVideo — tránh những tài khoản livestream thuần (commissionVideo=0,
         // ownerVideo=null) làm loãng bảng xếp hạng.
         const entries = data
-            .filter((a) => !a.error && (a.ownerVideo || (a.commissionVideo || 0) > 0))
+            .filter(
+                (a) =>
+                    !a.error && (a.ownerVideo || (a.commissionVideo || 0) > 0),
+            )
             .map((a) => ({
                 owner: a.ownerVideo || "Chưa phân công",
                 commission: a.commissionVideo || 0,
-                orders: (a.orders || []).filter((o) => o.source === "video").length,
+                orders: (a.orders || []).filter((o) => o.source === "video")
+                    .length,
             }));
 
-        res.json({ success: true, ...rangeInfo, ranking: groupByOwner(entries) });
+        res.json({
+            success: true,
+            ...rangeInfo,
+            ranking: groupByOwner(entries),
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
@@ -2124,7 +2845,11 @@ app.get("/api/reports/trend", async (req, res) => {
         const days = Math.min(90, Math.max(1, Number(req.query.days) || 14));
         const history = await readPhuTrachHistory(days);
 
-        const owners = [...new Set(history.accounts.map((k) => getOwner(k)).filter(Boolean))].sort();
+        const owners = [
+            ...new Set(
+                history.accounts.map((k) => getOwner(k)).filter(Boolean),
+            ),
+        ].sort();
         const series = history.days.map((label) => {
             let total = 0;
             const byOwner = {};
@@ -2151,11 +2876,16 @@ app.get("/api/reports/top-products", async (req, res) => {
     try {
         const days = Math.min(60, Math.max(1, Number(req.query.days) || 7));
         const ownerFilter = req.query.owner || null;
-        const todayVN = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);
+        const todayVN = new Date(Date.now() + 7 * 3600_000)
+            .toISOString()
+            .slice(0, 10);
         const startDate = addDaysStr(todayVN, -(days - 1));
 
         const snap = await getDocsFromServer(
-            query(collection(db, "productSnapshots"), where("dateVN", ">=", startDate))
+            query(
+                collection(db, "productSnapshots"),
+                where("dateVN", ">=", startDate),
+            ),
         );
 
         const map = {}; // key: tên sản phẩm → { name, revenue, qty, orders, sessions:Set }
@@ -2164,7 +2894,14 @@ app.get("/api/reports/top-products", async (req, res) => {
             if (ownerFilter && s.owner !== ownerFilter) return;
             for (const p of s.products || []) {
                 const k = p.name;
-                if (!map[k]) map[k] = { name: p.name, revenue: 0, qty: 0, orders: 0, sessions: 0 };
+                if (!map[k])
+                    map[k] = {
+                        name: p.name,
+                        revenue: 0,
+                        qty: 0,
+                        orders: 0,
+                        sessions: 0,
+                    };
                 map[k].revenue += p.revenue || 0;
                 map[k].qty += p.qty || 0;
                 map[k].orders += p.orders || 0;
@@ -2173,11 +2910,163 @@ app.get("/api/reports/top-products", async (req, res) => {
         });
 
         const list = Object.values(map).sort((a, b) => b.revenue - a.revenue);
-        res.json({ success: true, days, from: startDate, to: todayVN, products: list.slice(0, 50) });
+        res.json({
+            success: true,
+            days,
+            from: startDate,
+            to: todayVN,
+            products: list.slice(0, 50),
+        });
     } catch (err) {
         console.error(err);
         res.status(500).json({ success: false, error: err.message });
     }
 });
 
-app.listen(PORT, () => console.log(`\n✅ Server tại: http://localhost:${PORT}\n`));
+// ── Trợ lý AI: trả lời câu hỏi tự do của người dùng về cách dùng dashboard ──
+// Prompt hệ thống mô tả đúng các tab/tính năng thật của app, để bot bám sát
+// thực tế thay vì bịa — không liên quan gì tới dữ liệu Shopee thật của các
+// tài khoản (không gửi dữ liệu người dùng sang Gemini).
+const ASSISTANT_SYSTEM_PROMPT = `Bạn là trợ lý ảo của "Shopee Creator Stats Tracker" — dashboard nội bộ theo dõi
+thống kê phiên live & hoa hồng affiliate của nhiều tài khoản Shopee Creator, chia theo người phụ trách
+(HIẾU, THẾ, HUỆ, ĐẠI...). Nhiệm vụ của bạn là hướng dẫn NGƯỜI MỚI sử dụng dashboard này. Luôn trả lời
+ngắn gọn, đúng trọng tâm, bằng tiếng Việt, theo đúng các tính năng dưới đây — không bịa ra tính năng
+không tồn tại:
+
+CÁC TAB CHÍNH (thanh tab trên cùng):
+- 📹 "Phiên Live": danh sách tài khoản & phiên live hiện tại/gần nhất (trạng thái LIVE hay đã kết thúc),
+  xem sản phẩm trong phiên, có nút "Làm mới" để lấy dữ liệu mới nhất từ Shopee.
+- 💰 "Hoa Hồng": xem hoa hồng affiliate theo ngày/khoảng ngày của từng tài khoản, có bảng tổng hợp theo
+  người phụ trách, có thể Export Excel. Có nút đồng bộ dữ liệu lên Google Sheet (tab HH/VIDEO/PHỤ TRÁCH).
+- 📊 "Báo Cáo": các báo cáo xếp hạng (ranking) tài khoản theo doanh thu, xu hướng (trend) theo thời gian,
+  top sản phẩm bán chạy.
+- 🩹 "Điền Hoa Hồng Còn Thiếu": liệt kê tài khoản bị thiếu dữ liệu hoa hồng của 1 ngày cụ thể (do cron
+  đồng bộ sáng sớm có thể bị bỏ sót), cho phép điền tay số liệu còn thiếu rồi đồng bộ lại lên Sheet.
+- 🔐 "Mất Đã Thích": kiểm tra tài khoản nào không thêm được sản phẩm vào giỏ live (dùng 1 cookie riêng,
+  dán ngay trong tab này, KHÔNG phải cookie SPC_ST của tab Phiên Live).
+- ⚠️ "Gậy Vi Phạm": theo dõi cảnh báo vi phạm (violation) của tài khoản Shopee (cũng dùng 1 cookie riêng
+  khác, dán ngay trong tab này — không chung với 2 cookie ở trên).
+
+CÁCH THÊM/CẬP NHẬT COOKIE CHÍNH (SPC_ST — dùng để lấy dữ liệu phiên live & hoa hồng, đây là cookie quan
+trọng nhất, hầu hết câu hỏi về "cookie hết hạn" là nói tới cookie này):
+1. Vào tab 📹 "Phiên Live" → kéo xuống phần "🍪 Quản lý cookie Creator/Affiliate" → bấm để mở rộng.
+2. Đăng nhập creator.shopee.vn hoặc affiliate.shopee.vn bằng tài khoản Shopee cần theo dõi → F12 → tab
+   Network → chọn 1 request bất kỳ tới domain đó → copy dòng "cookie:" trong Request Headers (hoặc chỉ
+   cần giá trị cookie tên SPC_ST).
+3. Nhập tên tài khoản + dán cookie vào ô tương ứng trong phần "Quản lý cookie Creator/Affiliate" rồi bấm
+   "💾 Lưu cookie". Cookie này lưu ở Firestore collection "cookies", dùng chung cho tab Phiên Live + Hoa Hồng.
+4. Tài khoản nào thiếu/mất SPC_ST sẽ có dấu ⚠ cạnh tên trong danh sách — bấm vào tên tài khoản đó để mở
+   lại form và dán cookie mới.
+
+LƯU Ý QUAN TRỌNG: tab 🔐 "Mất Đã Thích" và ⚠️ "Gậy Vi Phạm" có cookie RIÊNG, KHÔNG liên quan đến SPC_ST
+ở trên — đây là 2 tính năng kiểm tra khác, mỗi tab có phần dán cookie của chính nó ngay trong tab đó
+(không liên quan tab Phiên Live): "Mất Đã Thích" dùng cookie lưu ở collection "notificationCookies" để
+kiểm tra tài khoản không thêm được sản phẩm vào giỏ live; "Gậy Vi Phạm" dùng cookie (cần SPC_F +
+csrftoken) lưu ở collection "violationCheckCookies" để kiểm tra cảnh báo vi phạm. Nếu người dùng hỏi
+chung chung "cookie hết hạn làm sao thêm lại", ưu tiên hướng dẫn cookie SPC_ST ở tab Phiên Live trước
+(vì đó là cookie chính, ảnh hưởng nhiều tính năng nhất), chỉ nói về 2 cookie kia nếu người dùng hỏi cụ
+thể về tab "Mất Đã Thích" hoặc "Gậy Vi Phạm".
+
+Ý NGHĨA TRẠNG THÁI PHIÊN LIVE: 1 = đang LIVE; các giá trị khác = phiên đã kết thúc/chưa bắt đầu.
+
+ĐỒNG BỘ GOOGLE SHEET: dashboard tự động đồng bộ dữ liệu hoa hồng lên Google Sheet mỗi ngày (cron ~9h
+sáng) và còn đồng bộ danh sách "người phụ trách" từ tab "PHỤ TRÁCH" của Sheet mỗi 10 phút — nên đổi
+người phụ trách 1 tài khoản thì sửa trực tiếp trên Sheet, dashboard sẽ tự cập nhật trong ít phút. Ngoài
+ra có thể bấm nút đồng bộ tay ngay trong tab "Hoa Hồng" nếu không muốn chờ cron.
+
+CẢNH BÁO EMAIL: hệ thống tự quét mỗi 10 phút, nếu phát hiện phiên live chạy liên tục quá ngưỡng giờ quy
+định (mặc định 23h) thì gửi email cảnh báo gộp, không gửi lặp lại cho cùng 1 phiên.
+
+Nếu câu hỏi nằm ngoài phạm vi dashboard này (ví dụ hỏi kiến thức Shopee nói chung không liên quan tới
+tính năng của app), hãy trả lời ngắn gọn nếu biết, nhưng nói rõ đây không phải tính năng của dashboard.
+Nếu không chắc câu trả lời, hãy nói thật là không chắc thay vì bịa.`;
+
+app.post("/api/assistant", async (req, res) => {
+    if (!GEMINI_API_KEY) {
+        return res
+            .status(503)
+            .json({
+                success: false,
+                error: "Trợ lý AI chưa được cấu hình (thiếu GEMINI_API_KEY trên server)",
+            });
+    }
+    try {
+        const question = String(req.body?.question || "").trim();
+        if (!question)
+            return res
+                .status(400)
+                .json({ success: false, error: "Thiếu nội dung câu hỏi" });
+        if (question.length > 2000)
+            return res
+                .status(400)
+                .json({ success: false, error: "Câu hỏi quá dài" });
+
+        // history: mảng [{role:"user"|"model", text:"..."}] tuỳ chọn, để giữ ngữ cảnh hội thoại
+        // ngắn ở phía client — không lưu lại trên server.
+        const history = Array.isArray(req.body?.history)
+            ? req.body.history.slice(-8)
+            : [];
+
+        const contents = [
+            ...history
+                .filter(
+                    (m) =>
+                        m &&
+                        typeof m.text === "string" &&
+                        (m.role === "user" || m.role === "model"),
+                )
+                .map((m) => ({
+                    role: m.role,
+                    parts: [{ text: m.text.slice(0, 2000) }],
+                })),
+            { role: "user", parts: [{ text: question }] },
+        ];
+
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
+        const geminiRes = await axios.post(
+            url,
+            {
+                system_instruction: {
+                    parts: [{ text: ASSISTANT_SYSTEM_PROMPT }],
+                },
+                contents,
+                generationConfig: { temperature: 0.4, maxOutputTokens: 1024 },
+            },
+            { timeout: 45000 },
+        );
+
+        const answer = geminiRes.data?.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text)
+            .join("")
+            .trim();
+        if (!answer) {
+            const blockReason = geminiRes.data?.promptFeedback?.blockReason;
+            return res
+                .status(502)
+                .json({
+                    success: false,
+                    error: blockReason
+                        ? `Câu hỏi bị chặn (${blockReason})`
+                        : "Không nhận được phản hồi từ trợ lý AI",
+                });
+        }
+        res.json({ success: true, answer });
+    } catch (err) {
+        console.error("Lỗi /api/assistant:", err.response?.data || err.message);
+        const geminiMsg = err.response?.data?.error?.message;
+        const isTimeout =
+            err.code === "ECONNABORTED" || /timeout/i.test(err.message || "");
+        res.status(isTimeout ? 504 : 500).json({
+            success: false,
+            error:
+                geminiMsg ||
+                (isTimeout
+                    ? "Trợ lý AI phản hồi quá lâu, vui lòng thử lại."
+                    : err.message),
+        });
+    }
+});
+
+app.listen(PORT, () =>
+    console.log(`\n✅ Server tại: http://localhost:${PORT}\n`),
+);

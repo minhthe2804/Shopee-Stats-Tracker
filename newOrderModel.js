@@ -16,16 +16,16 @@ import mongoose from "mongoose";
 
 const newOrderSchema = new mongoose.Schema(
     {
-        orderId:     { type: String, required: true, unique: true, index: true },
-        account:     { type: String, default: "" },
-        owner:       { type: String, default: "" },
+        orderId: { type: String, required: true, unique: true, index: true },
+        account: { type: String, default: "" },
+        owner: { type: String, default: "" },
         productName: { type: String, default: "" },
-        itemValue:   { type: Number, default: 0 }, // doanh thu đơn (giá trị bán được)
-        commission:  { type: Number, default: 0 }, // hoa hồng — giữ để tham khảo
-        source:      { type: String, default: "" },
-        detectedAt:  { type: Date, default: Date.now, index: true },
+        itemValue: { type: Number, default: 0 }, // doanh thu đơn (giá trị bán được)
+        commission: { type: Number, default: 0 }, // hoa hồng — giữ để tham khảo
+        source: { type: String, default: "" },
+        detectedAt: { type: Date, default: Date.now, index: true },
     },
-    { collection: "newOrders", versionKey: false }
+    { collection: "newOrders", versionKey: false },
 );
 
 // Kết nối riêng (không phải mongoose.connect() mặc định dùng cho Live
@@ -54,7 +54,9 @@ const HARDCODED_NEW_ORDER_URI =
 export async function connectNewOrderDb() {
     const uri = process.env.NEW_ORDER_MONGODB_URI || HARDCODED_NEW_ORDER_URI;
     if (!uri) {
-        console.warn("⚠️  Không có NEW_ORDER_MONGODB_URI — tính năng thông báo đơn mới sẽ không hoạt động");
+        console.warn(
+            "⚠️  Không có NEW_ORDER_MONGODB_URI — tính năng thông báo đơn mới sẽ không hoạt động",
+        );
         return false;
     }
     try {

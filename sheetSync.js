@@ -1,15 +1,18 @@
 import { google } from "googleapis";
 
 // ── Cấu hình ─────────────────────────────────────────────────────────────────
-const SPREADSHEET_ID = process.env.GOOGLE_SHEET_ID || "1tCCd-feRDt3eZxbMvm-j7pGnfSxofpTUe-5aLXNF1rQ";
-const SHEET_NAME      = process.env.GOOGLE_SHEET_TAB || "HH";
+const SPREADSHEET_ID =
+    process.env.GOOGLE_SHEET_ID ||
+    "1tCCd-feRDt3eZxbMvm-j7pGnfSxofpTUe-5aLXNF1rQ";
+const SHEET_NAME = process.env.GOOGLE_SHEET_TAB || "HH";
 
 // ── Auth ─────────────────────────────────────────────────────────────────────
 // GOOGLE_SERVICE_ACCOUNT_KEY: dán NGUYÊN VĂN nội dung file JSON của service account
 // vào biến môi trường này trên Render (Environment → Add Environment Variable).
 function loadServiceAccountKey() {
     const raw = process.env.GOOGLE_SERVICE_ACCOUNT_KEY;
-    if (!raw) throw new Error("Thiếu biến môi trường GOOGLE_SERVICE_ACCOUNT_KEY");
+    if (!raw)
+        throw new Error("Thiếu biến môi trường GOOGLE_SERVICE_ACCOUNT_KEY");
     return JSON.parse(raw);
 }
 
@@ -17,12 +20,9 @@ let sheetsClient = null;
 async function getSheets() {
     if (sheetsClient) return sheetsClient;
     const key = loadServiceAccountKey();
-    const auth = new google.auth.JWT(
-        key.client_email,
-        null,
-        key.private_key,
-        ["https://www.googleapis.com/auth/spreadsheets"]
-    );
+    const auth = new google.auth.JWT(key.client_email, null, key.private_key, [
+        "https://www.googleapis.com/auth/spreadsheets",
+    ]);
     await auth.authorize();
     sheetsClient = google.sheets({ version: "v4", auth });
     return sheetsClient;
@@ -41,8 +41,11 @@ function colLetter(n) {
 
 // ── Helper: định dạng ngày dạng "dd.mm" ──────────────────────────────────────
 export function formatDayLabel(dateInput) {
-    const d = typeof dateInput === "string" ? new Date(dateInput + "T00:00:00") : dateInput;
-    const day   = String(d.getDate()).padStart(2, "0");
+    const d =
+        typeof dateInput === "string"
+            ? new Date(dateInput + "T00:00:00")
+            : dateInput;
+    const day = String(d.getDate()).padStart(2, "0");
     const month = String(d.getMonth() + 1).padStart(2, "0");
     return `${day}.${month}`;
 }
@@ -78,8 +81,11 @@ async function getSheetIdByName(sheets, sheetName) {
         spreadsheetId: SPREADSHEET_ID,
         fields: "sheets(properties(sheetId,title))",
     });
-    const found = meta.data.sheets.find((s) => s.properties.title === sheetName);
-    if (!found) throw new Error(`Không tìm thấy tab "${sheetName}" trong file Sheet`);
+    const found = meta.data.sheets.find(
+        (s) => s.properties.title === sheetName,
+    );
+    if (!found)
+        throw new Error(`Không tìm thấy tab "${sheetName}" trong file Sheet`);
     return found.properties.sheetId;
 }
 
@@ -97,7 +103,10 @@ export async function syncCommissionToSheet(dateStr, rows) {
 
     // Xoá dữ liệu cũ trước (trừ header) để không sót lại tài khoản của ngày
     // trước nếu danh sách tài khoản hôm nay ngắn hơn.
-    const colARes = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${SHEET_NAME}!A:A` });
+    const colARes = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${SHEET_NAME}!A:A`,
+    });
     const existingRowCount = (colARes.data.values || []).length;
     if (existingRowCount > 1) {
         await sheets.spreadsheets.values.clear({
@@ -106,7 +115,10 @@ export async function syncCommissionToSheet(dateStr, rows) {
         });
     }
 
-    const values = [["Tài khoản", dateStr], ...rows.map((r) => [r.key, r.value])];
+    const values = [
+        ["Tài khoản", dateStr],
+        ...rows.map((r) => [r.key, r.value]),
+    ];
     await sheets.spreadsheets.values.update({
         spreadsheetId: SPREADSHEET_ID,
         range: `${SHEET_NAME}!A1`,
@@ -136,17 +148,32 @@ export async function syncCommissionToSheet(dateStr, rows) {
  */
 export async function syncCommissionToPhuTrachSheet(
     dayLabel,
-    tabName = "PHỤ TRÁCH", accountHeader = "ACCOUNT", anchorHeader = "Tổng"
+    tabName = "PHỤ TRÁCH",
+    accountHeader = "ACCOUNT",
+    anchorHeader = "Tổng",
 ) {
     const sheets = await getSheets();
 
     // 1. Tìm vị trí cột ACCOUNT và cột mốc HH HÔM QUA
-    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+    const row1Res = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!1:1`,
+    });
     const row1Values = row1Res.data.values?.[0] || [];
-    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
-    const anchorColIdx0  = row1Values.findIndex((h) => (h || "").trim() === anchorHeader);
-    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
-    if (anchorColIdx0 === -1)  throw new Error(`Không tìm thấy cột "${anchorHeader}" trong tab "${tabName}"`);
+    const accountColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === accountHeader,
+    );
+    const anchorColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === anchorHeader,
+    );
+    if (accountColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`,
+        );
+    if (anchorColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${anchorHeader}" trong tab "${tabName}"`,
+        );
     const accountColLetter = colLetter(accountColIdx0 + 1);
 
     // Kiểm tra ngày này đã có cột sẵn chưa (tránh chèn trùng khi chạy lại)
@@ -157,8 +184,14 @@ export async function syncCommissionToPhuTrachSheet(
         const parsed = extractDayMonth(row1Values[i]);
         if (!parsed) continue;
         const sameDay = parsed.day === target.day;
-        const sameMonth = parsed.month == null || target.month == null || parsed.month === target.month;
-        if (sameDay && sameMonth) { existingColIdx0 = i; break; }
+        const sameMonth =
+            parsed.month == null ||
+            target.month == null ||
+            parsed.month === target.month;
+        if (sameDay && sameMonth) {
+            existingColIdx0 = i;
+            break;
+        }
     }
 
     let newCol;
@@ -169,12 +202,19 @@ export async function syncCommissionToPhuTrachSheet(
         await sheets.spreadsheets.batchUpdate({
             spreadsheetId: SPREADSHEET_ID,
             requestBody: {
-                requests: [{
-                    insertDimension: {
-                        range: { sheetId, dimension: "COLUMNS", startIndex: anchorColIdx0, endIndex: anchorColIdx0 + 1 },
-                        inheritFromBefore: true,
+                requests: [
+                    {
+                        insertDimension: {
+                            range: {
+                                sheetId,
+                                dimension: "COLUMNS",
+                                startIndex: anchorColIdx0,
+                                endIndex: anchorColIdx0 + 1,
+                            },
+                            inheritFromBefore: true,
+                        },
                     },
-                }],
+                ],
             },
         });
         newCol = colLetter(anchorColIdx0 + 1);
@@ -182,20 +222,26 @@ export async function syncCommissionToPhuTrachSheet(
 
     // 3. Lấy danh sách tài khoản hiện có (cột ACCOUNT, từ dòng 2 trở đi)
     const accountColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
     });
     const accountRows = accountColRes.data.values || [];
     if (accountRows.length === 0) return { column: newCol, rows: 0 };
     const lastRow = 1 + accountRows.length;
 
     // 4. Ghi header (dạng "dd.mm") + công thức VLOOKUP cho từng dòng có tài khoản
-    const formulaData = [{ range: `${tabName}!${newCol}1`, values: [[dayLabel]] }];
+    const formulaData = [
+        { range: `${tabName}!${newCol}1`, values: [[dayLabel]] },
+    ];
     for (let i = 0; i < accountRows.length; i++) {
         const rowNum = i + 2;
         const key = accountRows[i]?.[0];
         if (!key) continue; // dòng trống trong sheet, bỏ qua
         const formula = `=IFERROR(VLOOKUP(${accountColLetter}${rowNum},${SHEET_NAME}!A:B,2,FALSE),"")`;
-        formulaData.push({ range: `${tabName}!${newCol}${rowNum}`, values: [[formula]] });
+        formulaData.push({
+            range: `${tabName}!${newCol}${rowNum}`,
+            values: [[formula]],
+        });
     }
     await sheets.spreadsheets.values.batchUpdate({
         spreadsheetId: SPREADSHEET_ID,
@@ -220,7 +266,10 @@ export async function syncCommissionToPhuTrachSheet(
         const rawVal = computedValues[i]?.[0] ?? "";
         const val = isErrorValue(rawVal) ? "" : rawVal;
         if (val === "" && rawVal !== "") clearedCount++;
-        freezeData.push({ range: `${tabName}!${newCol}${rowNum}`, values: [[val]] });
+        freezeData.push({
+            range: `${tabName}!${newCol}${rowNum}`,
+            values: [[val]],
+        });
     }
     await sheets.spreadsheets.values.batchUpdate({
         spreadsheetId: SPREADSHEET_ID,
@@ -242,31 +291,73 @@ export async function syncCommissionToPhuTrachSheet(
 //   - Dòng thiếu ACCOUNT hoặc PHỤ TRÁCH
 const PLACEHOLDER_OWNER_VALUES = ["acc mới", "acc moi"];
 function isPlaceholderAccountValue(v) {
-    return String(v || "").trim().toLowerCase().startsWith("hợp tác live") ||
-           String(v || "").trim().toLowerCase().startsWith("hop tac live");
+    return (
+        String(v || "")
+            .trim()
+            .toLowerCase()
+            .startsWith("hợp tác live") ||
+        String(v || "")
+            .trim()
+            .toLowerCase()
+            .startsWith("hop tac live")
+    );
 }
 function isPlaceholderOwnerValue(v) {
-    return PLACEHOLDER_OWNER_VALUES.includes(String(v || "").trim().toLowerCase());
+    return PLACEHOLDER_OWNER_VALUES.includes(
+        String(v || "")
+            .trim()
+            .toLowerCase(),
+    );
 }
 
 export async function readOwnersFromSheet(
-    tabName = "PHỤ TRÁCH", accountHeader = "ACCOUNT", ownerHeader = "PHỤ TRÁCH"
+    tabName = "PHỤ TRÁCH",
+    accountHeader = "ACCOUNT",
+    ownerHeader = "PHỤ TRÁCH",
 ) {
     const sheets = await getSheets();
 
-    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+    const row1Res = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!1:1`,
+    });
     const row1Values = row1Res.data.values?.[0] || [];
-    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
-    const ownerColIdx0   = row1Values.findIndex((h) => (h || "").trim() === ownerHeader);
-    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
-    if (ownerColIdx0 === -1)   throw new Error(`Không tìm thấy cột "${ownerHeader}" trong tab "${tabName}"`);
+    const accountColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === accountHeader,
+    );
+    const ownerColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === ownerHeader,
+    );
+    if (accountColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`,
+        );
+    if (ownerColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${ownerHeader}" trong tab "${tabName}"`,
+        );
 
     // Cột GIỎ (tuỳ chọn) — số giỏ hàng của từng tài khoản (100 / 500 ...)
-    const cartColIdx0 = row1Values.findIndex((h) => String(h || "").trim().toUpperCase() === "GIỎ");
+    const cartColIdx0 = row1Values.findIndex(
+        (h) =>
+            String(h || "")
+                .trim()
+                .toUpperCase() === "GIỎ",
+    );
     // Cột NHÓM ZALO (tuỳ chọn) — tên/mã nhóm Zalo của từng tài khoản, chỉ để
     // hiển thị/lọc trên dashboard, không dùng để tính toán gì.
-    const zaloColIdx0 = row1Values.findIndex((h) => String(h || "").trim().toUpperCase() === "NHÓM ZALO");
-    const lo = Math.min(accountColIdx0, ownerColIdx0, cartColIdx0 === -1 ? Infinity : cartColIdx0, zaloColIdx0 === -1 ? Infinity : zaloColIdx0);
+    const zaloColIdx0 = row1Values.findIndex(
+        (h) =>
+            String(h || "")
+                .trim()
+                .toUpperCase() === "NHÓM ZALO",
+    );
+    const lo = Math.min(
+        accountColIdx0,
+        ownerColIdx0,
+        cartColIdx0 === -1 ? Infinity : cartColIdx0,
+        zaloColIdx0 === -1 ? Infinity : zaloColIdx0,
+    );
     const hi = Math.max(accountColIdx0, ownerColIdx0, cartColIdx0, zaloColIdx0);
     const res = await sheets.spreadsheets.values.get({
         spreadsheetId: SPREADSHEET_ID,
@@ -274,9 +365,9 @@ export async function readOwnersFromSheet(
     });
     const rows = res.data.values || [];
     const relAccountIdx = accountColIdx0 - lo;
-    const relOwnerIdx   = ownerColIdx0 - lo;
-    const relCartIdx    = cartColIdx0 === -1 ? -1 : cartColIdx0 - lo;
-    const relZaloIdx     = zaloColIdx0 === -1 ? -1 : zaloColIdx0 - lo;
+    const relOwnerIdx = ownerColIdx0 - lo;
+    const relCartIdx = cartColIdx0 === -1 ? -1 : cartColIdx0 - lo;
+    const relZaloIdx = zaloColIdx0 === -1 ? -1 : zaloColIdx0 - lo;
 
     const map = {};
     const carts = {};
@@ -284,30 +375,59 @@ export async function readOwnersFromSheet(
     let skipped = 0;
     for (const row of rows) {
         const account = (row[relAccountIdx] || "").trim();
-        const owner   = (row[relOwnerIdx] || "").trim();
+        const owner = (row[relOwnerIdx] || "").trim();
         if (!account || !owner) continue;
-        if (isPlaceholderAccountValue(account) || isPlaceholderOwnerValue(owner)) { skipped++; continue; }
+        if (
+            isPlaceholderAccountValue(account) ||
+            isPlaceholderOwnerValue(owner)
+        ) {
+            skipped++;
+            continue;
+        }
         map[account] = owner;
-        if (relCartIdx !== -1) { const c = String(row[relCartIdx] ?? "").trim(); if (c) carts[account] = c; }
-        if (relZaloIdx !== -1) { const z = String(row[relZaloIdx] ?? "").trim(); if (z) zalos[account] = z; }
+        if (relCartIdx !== -1) {
+            const c = String(row[relCartIdx] ?? "").trim();
+            if (c) carts[account] = c;
+        }
+        if (relZaloIdx !== -1) {
+            const z = String(row[relZaloIdx] ?? "").trim();
+            if (z) zalos[account] = z;
+        }
     }
-    return { map, carts, zalos, count: Object.keys(map).length, skipped, cartColFound: cartColIdx0 !== -1, zaloColFound: zaloColIdx0 !== -1 };
+    return {
+        map,
+        carts,
+        zalos,
+        count: Object.keys(map).length,
+        skipped,
+        cartColFound: cartColIdx0 !== -1,
+        zaloColFound: zaloColIdx0 !== -1,
+    };
 }
-
 
 // Dùng cho báo cáo (biểu đồ xu hướng, xếp hạng theo tuần) — tận dụng lại dữ
 // liệu đã đồng bộ mỗi ngày thay vì gọi lại API Shopee.
 // Trả về: { days: ["dd.mm", ...] (cũ→mới), accounts: [key,...], matrix: { key: { "dd.mm": number|null } } }
 export async function readPhuTrachHistory(
     maxDays = 30,
-    tabName = "PHỤ TRÁCH", accountHeader = "ACCOUNT", anchorHeader = "Tổng"
+    tabName = "PHỤ TRÁCH",
+    accountHeader = "ACCOUNT",
+    anchorHeader = "Tổng",
 ) {
     const sheets = await getSheets();
 
-    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+    const row1Res = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!1:1`,
+    });
     const row1Values = row1Res.data.values?.[0] || [];
-    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
-    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
+    const accountColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === accountHeader,
+    );
+    if (accountColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`,
+        );
     const accountColLetter = colLetter(accountColIdx0 + 1);
 
     // Các cột ngày là những cột có tiêu đề dạng "dd.mm" (khác ACCOUNT / HH HÔM QUA).
@@ -318,23 +438,36 @@ export async function readPhuTrachHistory(
         if (i === accountColIdx0) continue;
         const header = (row1Values[i] || "").trim();
         if (header === anchorHeader) continue;
-        if (extractDayMonth(header)) dayCols.push({ label: header, colIdx0: i });
+        if (extractDayMonth(header))
+            dayCols.push({ label: header, colIdx0: i });
     }
     const selected = dayCols.slice(-maxDays);
 
     const accountColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
     });
-    const accountRows = (accountColRes.data.values || []).map((r) => r[0]).filter(Boolean);
+    const accountRows = (accountColRes.data.values || [])
+        .map((r) => r[0])
+        .filter(Boolean);
     if (accountRows.length === 0 || selected.length === 0) {
-        return { days: selected.map((d) => d.label), accounts: accountRows, matrix: {} };
+        return {
+            days: selected.map((d) => d.label),
+            accounts: accountRows,
+            matrix: {},
+        };
     }
     const lastRow = 1 + (accountColRes.data.values || []).length;
 
     // Đọc gộp toàn bộ các cột ngày cần thiết trong 1 lần gọi API
-    const ranges = selected.map((d) => `${tabName}!${colLetter(d.colIdx0 + 1)}2:${colLetter(d.colIdx0 + 1)}${lastRow}`);
+    const ranges = selected.map(
+        (d) =>
+            `${tabName}!${colLetter(d.colIdx0 + 1)}2:${colLetter(d.colIdx0 + 1)}${lastRow}`,
+    );
     const batchRes = await sheets.spreadsheets.values.batchGet({
-        spreadsheetId: SPREADSHEET_ID, ranges, valueRenderOption: "UNFORMATTED_VALUE",
+        spreadsheetId: SPREADSHEET_ID,
+        ranges,
+        valueRenderOption: "UNFORMATTED_VALUE",
     });
     const valueRanges = batchRes.data.valueRanges || [];
 
@@ -345,12 +478,21 @@ export async function readPhuTrachHistory(
         matrix[key] = {};
         for (let di = 0; di < selected.length; di++) {
             const raw = valueRanges[di]?.values?.[ai]?.[0];
-            const num = typeof raw === "number" ? raw : (raw != null && raw !== "" && !isNaN(Number(raw)) ? Number(raw) : null);
+            const num =
+                typeof raw === "number"
+                    ? raw
+                    : raw != null && raw !== "" && !isNaN(Number(raw))
+                      ? Number(raw)
+                      : null;
             matrix[key][selected[di].label] = num;
         }
     }
 
-    return { days: selected.map((d) => d.label), accounts: accountRows, matrix };
+    return {
+        days: selected.map((d) => d.label),
+        accounts: accountRows,
+        matrix,
+    };
 }
 
 // ── Điền hoa hồng CÒN THIẾU cho 1 ngày đã đồng bộ ───────────────────────────
@@ -361,26 +503,50 @@ export async function readPhuTrachHistory(
 
 // Tìm cột của 1 ngày (dayLabel dạng "dd.mm") đã tồn tại sẵn trong tab PHỤ TRÁCH.
 // Trả về null nếu cột đó chưa từng được tạo (ngày đó chưa được đồng bộ lần nào).
-async function findDayColumn(sheets, tabName, dayLabel, accountHeader, anchorHeader) {
-    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+async function findDayColumn(
+    sheets,
+    tabName,
+    dayLabel,
+    accountHeader,
+    anchorHeader,
+) {
+    const row1Res = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!1:1`,
+    });
     const row1Values = row1Res.data.values?.[0] || [];
-    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
-    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
+    const accountColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === accountHeader,
+    );
+    if (accountColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`,
+        );
     const target = extractDayMonth(dayLabel);
     if (!target) throw new Error(`dayLabel không hợp lệ: "${dayLabel}"`);
 
     let colIdx0 = -1;
     for (let i = 0; i < row1Values.length; i++) {
         if (i === accountColIdx0) continue;
-        if (anchorHeader && (row1Values[i] || "").trim() === anchorHeader) continue;
+        if (anchorHeader && (row1Values[i] || "").trim() === anchorHeader)
+            continue;
         const parsed = extractDayMonth(row1Values[i]);
         if (!parsed) continue;
         const sameDay = parsed.day === target.day;
-        const sameMonth = parsed.month == null || target.month == null || parsed.month === target.month;
-        if (sameDay && sameMonth) { colIdx0 = i; break; }
+        const sameMonth =
+            parsed.month == null ||
+            target.month == null ||
+            parsed.month === target.month;
+        if (sameDay && sameMonth) {
+            colIdx0 = i;
+            break;
+        }
     }
     if (colIdx0 === -1) return null;
-    return { accountColLetter: colLetter(accountColIdx0 + 1), dayColLetter: colLetter(colIdx0 + 1) };
+    return {
+        accountColLetter: colLetter(accountColIdx0 + 1),
+        dayColLetter: colLetter(colIdx0 + 1),
+    };
 }
 
 /**
@@ -394,22 +560,34 @@ async function findDayColumn(sheets, tabName, dayLabel, accountHeader, anchorHea
  *          chưa từng được đồng bộ (chưa có cột trong sheet)
  */
 export async function getMissingCommissionAccounts(
-    dayLabel, tabName = "PHỤ TRÁCH", accountHeader = "ACCOUNT", anchorHeader = "Tổng"
+    dayLabel,
+    tabName = "PHỤ TRÁCH",
+    accountHeader = "ACCOUNT",
+    anchorHeader = "Tổng",
 ) {
     const sheets = await getSheets();
-    const loc = await findDayColumn(sheets, tabName, dayLabel, accountHeader, anchorHeader);
+    const loc = await findDayColumn(
+        sheets,
+        tabName,
+        dayLabel,
+        accountHeader,
+        anchorHeader,
+    );
     if (!loc) return null;
 
     const { accountColLetter, dayColLetter } = loc;
     const accountColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
     });
     const accountRows = accountColRes.data.values || [];
-    if (accountRows.length === 0) return { dayColumn: dayColLetter, accounts: [] };
+    if (accountRows.length === 0)
+        return { dayColumn: dayColLetter, accounts: [] };
     const lastRow = 1 + accountRows.length;
 
     const dayColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${dayColLetter}2:${dayColLetter}${lastRow}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${dayColLetter}2:${dayColLetter}${lastRow}`,
     });
     const dayValues = dayColRes.data.values || [];
 
@@ -418,7 +596,8 @@ export async function getMissingCommissionAccounts(
         const account = (accountRows[i]?.[0] || "").trim();
         if (!account || isPlaceholderAccountValue(account)) continue; // dòng trống/placeholder, bỏ qua
         const cell = dayValues[i]?.[0];
-        const isEmpty = cell === undefined || cell === null || String(cell).trim() === "";
+        const isEmpty =
+            cell === undefined || cell === null || String(cell).trim() === "";
         if (isEmpty) accounts.push(account);
     }
     return { dayColumn: dayColLetter, accounts };
@@ -435,15 +614,29 @@ export async function getMissingCommissionAccounts(
  *          account trong valuesByAccount nhưng không thấy ở cột ACCOUNT của sheet
  */
 export async function fillMissingCommissionValues(
-    dayLabel, valuesByAccount, tabName = "PHỤ TRÁCH", accountHeader = "ACCOUNT", anchorHeader = "Tổng"
+    dayLabel,
+    valuesByAccount,
+    tabName = "PHỤ TRÁCH",
+    accountHeader = "ACCOUNT",
+    anchorHeader = "Tổng",
 ) {
     const sheets = await getSheets();
-    const loc = await findDayColumn(sheets, tabName, dayLabel, accountHeader, anchorHeader);
-    if (!loc) throw new Error(`Chưa có cột ngày "${dayLabel}" trong tab "${tabName}" — cần chạy đồng bộ đầy đủ cho ngày đó trước`);
+    const loc = await findDayColumn(
+        sheets,
+        tabName,
+        dayLabel,
+        accountHeader,
+        anchorHeader,
+    );
+    if (!loc)
+        throw new Error(
+            `Chưa có cột ngày "${dayLabel}" trong tab "${tabName}" — cần chạy đồng bộ đầy đủ cho ngày đó trước`,
+        );
 
     const { accountColLetter, dayColLetter } = loc;
     const accountColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
     });
     const accountRows = accountColRes.data.values || [];
 
@@ -455,7 +648,10 @@ export async function fillMissingCommissionValues(
         const rowNum = i + 2;
         const raw = valuesByAccount[account];
         const val = isErrorValue(raw) ? "" : raw; // phòng hờ, không nên xảy ra vì caller chỉ truyền số thành công
-        data.push({ range: `${tabName}!${dayColLetter}${rowNum}`, values: [[val]] });
+        data.push({
+            range: `${tabName}!${dayColLetter}${rowNum}`,
+            values: [[val]],
+        });
         remaining.delete(account);
     }
     if (data.length > 0) {
@@ -496,17 +692,28 @@ export async function fillMissingCommissionValues(
  * @returns {{column:string, isNewColumn:boolean, rows:number, matched:number}}
  */
 export async function syncCommissionVideoToSheet(
-    dayLabel, valuesByAccount, tabName = "VIDEO", accountHeader = "ACCOUNT"
+    dayLabel,
+    valuesByAccount,
+    tabName = "VIDEO",
+    accountHeader = "ACCOUNT",
 ) {
     const sheets = await getSheets();
 
     // 1. Vị trí cột ACCOUNT + toàn bộ header hàng 1 hiện có (kể cả các cột ẩn
     // như T7..T11 hay các cột ngày đã có — đều KHÔNG bị đụng tới, chỉ dùng để
     // biết cột cuối cùng đang dùng ở đâu).
-    const row1Res = await sheets.spreadsheets.values.get({ spreadsheetId: SPREADSHEET_ID, range: `${tabName}!1:1` });
+    const row1Res = await sheets.spreadsheets.values.get({
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!1:1`,
+    });
     const row1Values = row1Res.data.values?.[0] || [];
-    const accountColIdx0 = row1Values.findIndex((h) => (h || "").trim() === accountHeader);
-    if (accountColIdx0 === -1) throw new Error(`Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`);
+    const accountColIdx0 = row1Values.findIndex(
+        (h) => (h || "").trim() === accountHeader,
+    );
+    if (accountColIdx0 === -1)
+        throw new Error(
+            `Không tìm thấy cột "${accountHeader}" trong tab "${tabName}"`,
+        );
     const accountColLetter = colLetter(accountColIdx0 + 1);
 
     // 2. Tìm cột ngày đã tồn tại sẵn (đồng bộ lại cùng 1 ngày thì dùng lại,
@@ -520,8 +727,14 @@ export async function syncCommissionVideoToSheet(
         const parsed = extractDayMonth(row1Values[i]);
         if (!parsed) continue;
         const sameDay = parsed.day === target.day;
-        const sameMonth = parsed.month == null || target.month == null || parsed.month === target.month;
-        if (sameDay && sameMonth) { dayColIdx0 = i; break; }
+        const sameMonth =
+            parsed.month == null ||
+            target.month == null ||
+            parsed.month === target.month;
+        if (sameDay && sameMonth) {
+            dayColIdx0 = i;
+            break;
+        }
     }
     // Không có sẵn -> APPEND ngay sau cột cuối cùng đang dùng (row1Values.length
     // là số cột đã có header, nên cột kế tiếp theo index 0-based chính là đó).
@@ -531,20 +744,29 @@ export async function syncCommissionVideoToSheet(
 
     // 3. Danh sách tài khoản — đọc thẳng từ cột ACCOUNT của tab VIDEO.
     const accountColRes = await sheets.spreadsheets.values.get({
-        spreadsheetId: SPREADSHEET_ID, range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
+        spreadsheetId: SPREADSHEET_ID,
+        range: `${tabName}!${accountColLetter}2:${accountColLetter}`,
     });
-    const accountRows = (accountColRes.data.values || []).map((r) => (r[0] || "").trim());
-    if (accountRows.length === 0) return { column: dayCol, isNewColumn, rows: 0, matched: 0 };
+    const accountRows = (accountColRes.data.values || []).map((r) =>
+        (r[0] || "").trim(),
+    );
+    if (accountRows.length === 0)
+        return { column: dayCol, isNewColumn, rows: 0, matched: 0 };
 
     // 4. Ghi header (nếu là cột mới) + giá trị từng dòng — khớp account theo
     // kiểu đã chuẩn hoá (bỏ khoảng trắng thừa + không phân biệt hoa/thường),
     // giống hệt cách getOwner() ở server.js đang làm cho luồng Live.
-    const normKey = (k) => String(k || "").trim().toLowerCase();
+    const normKey = (k) =>
+        String(k || "")
+            .trim()
+            .toLowerCase();
     const normMap = {};
-    for (const [k, v] of Object.entries(valuesByAccount)) normMap[normKey(k)] = v;
+    for (const [k, v] of Object.entries(valuesByAccount))
+        normMap[normKey(k)] = v;
 
     const data = [];
-    if (isNewColumn) data.push({ range: `${tabName}!${dayCol}1`, values: [[dayLabel]] });
+    if (isNewColumn)
+        data.push({ range: `${tabName}!${dayCol}1`, values: [[dayLabel]] });
 
     let matched = 0;
     for (let i = 0; i < accountRows.length; i++) {
@@ -579,7 +801,9 @@ export async function syncCommissionVideoToSheet(
  *          chưa từng được đồng bộ (chưa có cột trong tab VIDEO)
  */
 export async function getMissingCommissionVideoAccounts(
-    dayLabel, tabName = "VIDEO", accountHeader = "ACCOUNT"
+    dayLabel,
+    tabName = "VIDEO",
+    accountHeader = "ACCOUNT",
 ) {
     return getMissingCommissionAccounts(dayLabel, tabName, accountHeader, null);
 }
@@ -593,7 +817,16 @@ export async function getMissingCommissionVideoAccounts(
  * @returns {{filled:number, notFoundInSheet:string[]}}
  */
 export async function fillMissingCommissionVideoValues(
-    dayLabel, valuesByAccount, tabName = "VIDEO", accountHeader = "ACCOUNT"
+    dayLabel,
+    valuesByAccount,
+    tabName = "VIDEO",
+    accountHeader = "ACCOUNT",
 ) {
-    return fillMissingCommissionValues(dayLabel, valuesByAccount, tabName, accountHeader, null);
+    return fillMissingCommissionValues(
+        dayLabel,
+        valuesByAccount,
+        tabName,
+        accountHeader,
+        null,
+    );
 }
